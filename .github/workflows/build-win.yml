@@ -1,0 +1,49 @@
+name: build-llama-vulkan-win
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "llama.cpp ref to build (default: PR #34646 head)"
+        required: false
+        default: "refs/pull/34646/head"
+
+jobs:
+  build-windows-vulkan:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout llama.cpp with PR #34646
+        uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: ${{ inputs.ref }}
+          fetch-depth: 1
+
+      - name: Show commit and verify patch
+        shell: pwsh
+        run: |
+          git log -1 --oneline
+          Select-String -Path "ggml/src/ggml-vulkan/ggml-vulkan.cpp" -Pattern "AMD_GCN" | Select-Object -First 5
+
+      - name: Configure (Vulkan, Release)
+        shell: pwsh
+        run: |
+          cmake -B build -G "Visual Studio 17 2022" -A x64 `
+            -DGGML_VULKAN=ON `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DLLAMA_BUILD_TESTS=OFF `
+            -DLLAMA_BUILD_SERVER=ON
+
+      - name: Build llama-cli, llama-server, llama-bench
+        shell: pwsh
+        run: cmake --build build --config Release --target llama-cli llama-server llama-bench --parallel 4
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-win-vulkan-fa-fix
+          path: |
+            build/bin/Release/*.exe
+            build/bin/Release/*.dll
+          if-no-files-found: error
+          retention-days: 30
