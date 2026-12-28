@@ -16,7 +16,7 @@ These are related driver-specific bottlenecks, but the available Vega 56 tests u
 
 ## Scope of the workaround
 
-The smaller Flash Attention tile is selected only on Windows with the proprietary AMD driver, GCN, 256-element K and V heads, F16 K/V cache, and the scalar FP32-accumulation path. It uses 8 rows, 16 columns, a 256-thread workgroup, a 16-element dimension split, a row split of 4, and shared-memory staging. It is applied only when the device reports that the tile fits.
+The smaller Flash Attention tile is selected only on Windows with the proprietary AMD driver, GCN, 256-element K and V heads, F16 K/V cache, and the scalar FP32-accumulation path when the query tile has at least four rows. It uses 8 rows, 16 columns, a 256-thread workgroup, a 16-element dimension split, a row split of 4, and shared-memory staging. It is applied only when the device reports that the tile fits. Smaller query tiles keep their existing tuning.
 
 Packed F16 loads are enabled for that Windows GCN scalar F16 path. Q-register caching is narrower: it is enabled only with the selected tile, FP16 support, and FP32 accumulation. Other platforms, drivers, head sizes, cache types, and Flash Attention paths keep their existing behavior.
 

@@ -39,7 +39,7 @@
 
 ## 修复内容与适用范围
 
-修复只在 Windows、AMD proprietary Vulkan driver、GCN、K/V head size 均为 256、K/V cache 均为 F16、scalar Flash Attention 路径启用。tile 还需通过设备的 shared-memory 支持检查。
+修复只在 Windows、AMD proprietary Vulkan driver、GCN、K/V head size 均为 256、K/V cache 均为 F16、scalar Flash Attention 路径且 query tile 至少有 4 行时启用。tile 还需通过设备的 shared-memory 支持检查。更小的 query tile 保持原有调优。
 
 - 选择 8 rows、16 columns、256-thread workgroup、`d_split=16`、`row_split=4` 和 shared-memory staging，以降低 GCN 256 维 attention shader 的寄存器压力。
 - 对这个路径使用 packed `uvec2` F16 load 并显式解包。

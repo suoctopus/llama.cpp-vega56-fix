@@ -39,7 +39,7 @@ See [Windows Vulkan prefill slowdown on Vega 56](docs/development/vulkan-vega56-
 
 ## Fix and scope
 
-The fix is enabled only for Windows, AMD's proprietary Vulkan driver, GCN, 256-dimension K/V heads, F16 K/V caches, and the scalar Flash Attention path. The tile must also pass the device shared-memory support check.
+The fix is enabled only for Windows, AMD's proprietary Vulkan driver, GCN, 256-dimension K/V heads, F16 K/V caches, and the scalar Flash Attention path when the query tile has at least four rows. The tile must also pass the device shared-memory support check. Smaller query tiles keep their existing tuning.
 
 - Selects 8 rows, 16 columns, a 256-thread workgroup, `d_split=16`, `row_split=4`, and shared-memory staging to reduce register pressure in the GCN 256-dimension attention shader.
 - Uses packed `uvec2` F16 loads with explicit unpacking on this path.

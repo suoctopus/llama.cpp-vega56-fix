@@ -1451,7 +1451,7 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
 #ifdef _WIN32
     if (device->driver_id == vk::DriverId::eAmdProprietary && device->architecture == AMD_GCN &&
         device->fp16 && f32acc && k_type == GGML_TYPE_F16 && v_type == GGML_TYPE_F16 &&
-        hsk == 256 && hsv == 256 && n_rows > 8) {
+        hsk == 256 && hsv == 256 && n_rows >= 4) {
         // This tested tile avoids GCN register spills for 256-element heads.
         vk_fa_tuning_params tuned = result;
         tuned.block_rows = 8;
