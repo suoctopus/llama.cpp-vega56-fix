@@ -81,7 +81,9 @@ Test generation speed separately, specifying a context depth with `-d` and a pos
 
 ## Syncing with upstream llama.cpp
 
-This repository retains the full upstream code history. Future updates can be merged into the fix branch, followed by resolving Vulkan-related conflicts and regression testing on Windows Vega 56. After adding the upstream remote for the first time, sync with:
+The Windows Vulkan build workflow checks out this repository and defaults to `fix/vulkan-gcn-sparse-prefill`; it does not build upstream `master` directly. Treat upstream `master` only as an update source: merge it into the fix branch, resolve Vulkan-related conflicts, then build and regression-test the fix branch on Windows Vega 56.
+
+This repository retains the full upstream code history. After adding the upstream remote for the first time, sync with:
 
 ```sh
 git remote add upstream https://github.com/ggml-org/llama.cpp.git

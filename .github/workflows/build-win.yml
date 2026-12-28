@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "llama.cpp ref to build (default: PR #34646 head)"
+        description: "Repository ref to build (default: fix/vulkan-gcn-sparse-prefill)"
         required: false
-        default: "refs/pull/34646/head"
+        default: "fix/vulkan-gcn-sparse-prefill"
 
 jobs:
   build-windows-vulkan:
@@ -14,10 +14,9 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Checkout llama.cpp with PR #34646
+      - name: Checkout repository ref
         uses: actions/checkout@v4
         with:
-          repository: ggml-org/llama.cpp
           ref: ${{ inputs.ref }}
           fetch-depth: 1
 
@@ -63,10 +62,12 @@ jobs:
         shell: pwsh
         run: |
           $sourceSha = (git rev-parse --short=12 HEAD).Trim()
+          $sourceCommit = (git rev-parse HEAD).Trim()
           $tag = "vulkan-fix-$sourceSha-run${env:GITHUB_RUN_NUMBER}-attempt${env:GITHUB_RUN_ATTEMPT}"
           $archive = "llama-win-vulkan-fa-fix-$sourceSha.zip"
           Compress-Archive -Path "build/bin/Release/*" -DestinationPath $archive -CompressionLevel Optimal
           "source_sha=$sourceSha" >> $env:GITHUB_OUTPUT
+          "source_commit=$sourceCommit" >> $env:GITHUB_OUTPUT
           "tag=$tag" >> $env:GITHUB_OUTPUT
           "archive=$archive" >> $env:GITHUB_OUTPUT
 
@@ -88,12 +89,13 @@ jobs:
           RELEASE_TAG: ${{ steps.package.outputs.tag }}
           RELEASE_ARCHIVE: ${{ steps.package.outputs.archive }}
           SOURCE_SHA: ${{ steps.package.outputs.source_sha }}
+          SOURCE_COMMIT: ${{ steps.package.outputs.source_commit }}
         run: |
           $title = "Vulkan Vega 56 fix $env:SOURCE_SHA (run $env:GITHUB_RUN_NUMBER)"
-          $notes = "Built from ggml-org/llama.cpp commit $env:SOURCE_SHA. Workflow run: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+          $notes = "Built from $env:GITHUB_REPOSITORY commit $env:SOURCE_COMMIT. Workflow run: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
           gh release create $env:RELEASE_TAG $env:RELEASE_ARCHIVE `
             --repo $env:GITHUB_REPOSITORY `
-            --target $env:GITHUB_SHA `
+            --target $env:SOURCE_COMMIT `
             --title $title `
             --notes $notes `
             --prerelease

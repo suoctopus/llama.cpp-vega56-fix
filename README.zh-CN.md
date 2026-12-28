@@ -81,7 +81,9 @@ Vulkan backend 在 Linux 构建通过，但这不能替代 Windows AMD 专有驱
 
 ## 与官方 llama.cpp 同步
 
-本仓库保留上游的完整代码历史，后续可把官方更新 merge 到修复分支，再解决 Vulkan 相关冲突并在 Windows Vega 56 上回归测试。首次添加上游 remote 后，可按以下方式同步：
+Windows Vulkan 构建 workflow 会 checkout 本仓库，默认构建 `fix/vulkan-gcn-sparse-prefill`；它不会直接构建上游 `master`。上游 `master` 仅作为更新来源：将其合并到修复分支，解决 Vulkan 相关冲突后，再从修复分支构建并在 Windows Vega 56 上回归测试。
+
+本仓库保留上游的完整代码历史。首次添加上游 remote 后，可按以下方式同步：
 
 ```sh
 git remote add upstream https://github.com/ggml-org/llama.cpp.git
