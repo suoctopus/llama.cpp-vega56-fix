@@ -27,34 +27,26 @@ The primary maintenance branch is `fix/vulkan-gcn-sparse-prefill`. The fix is de
 
 ## Root cause and evidence
 
-The Windows logs confirm that the scalar Flash Attention path is the bottleneck and that tile tuning cannot safely cover this driver:
+The available logs identify the Vulkan scalar Flash Attention path as the bottleneck, but do not establish the exact Windows-versus-Linux cause. The Vega 56 reports `matrix cores: none` and `int dot: 0`; FA uses a scalar kernel while non-FA attention uses separate tiled matmul and softmax kernels. GCN devices with 256-dimensional K/V heads were also excluded from FA's mask-block skip optimization.
 
-- On the target Radeon RX Vega system, `llama-bench -p 8192` reported 389.63 t/s with FA on and 1689.20 t/s with FA off. Vulkan timings show the full-attention `FLASH_ATTN_EXT` operations growing to hundreds of milliseconds per call as KV length reaches 8192.
-- Pipeline statistics for the current 8x32 tile still report 256 VGPRs and scratch usage of 672 to 1920 bytes for some shader variants. The wider tile therefore did not eliminate register spilling.
-- The packed `uvec2` F16 load workaround cannot replace FA fallback because the 8x32 and 4x32 tuning candidates both retained severe spill or regressions.
-- The 16384-token A/B on build `79fb5c1` measured 217.65 t/s with FA on and 1707.43 t/s with FA off. This disproves tile tuning as the fix for the target Vega 56.
-- Linux uses different Vulkan shader compiler and driver code generation. No matching Linux pipeline capture is available, so the exact compiler/JIT difference remains unmeasured.
+- On the target Radeon RX Vega system, `llama-bench -p 8192` reported 389.63 t/s with FA on and 1689.20 t/s with FA off. Vulkan timings show full-attention `FLASH_ATTN_EXT` operations growing to hundreds of milliseconds per call as KV length reaches 8192.
+- Pipeline statistics reported 256 VGPRs and 672 to 1920 bytes of scratch for some variants, which is consistent with register spilling.
+- The 16384-token A/B on build `79fb5c1` measured 217.65 t/s with FA on and 1707.43 t/s with FA off. That build combined a 4x32 tile with custom split-K, so it did not isolate either scheduling change.
+- An upstream report on RDNA2 also measured scalar FA slowing sharply with context length when matrix cores were unavailable. Its 4-row result is useful evidence for testing smaller tiles, but it does not prove a Vega 56 fix.
 
-The current change disables Vulkan Flash Attention for AMD proprietary GCN devices on Windows and lets the graph scheduler use the established CPU fallback path. `GGML_VK_FORCE_FA=1` restores the upstream/proprietary FA path for isolated diagnosis.
+The current candidate keeps Vulkan FA enabled. It removes the failed 4x32/custom split-K combination, restores the prior 8x16 specialization for Windows GCN with 256-dimensional F16 K/V, enables mask-block skipping for that case, and logs the Vulkan driver version. It has not yet been benchmarked on the target Windows system.
 
 See [Windows Vulkan prefill slowdown on Vega 56](docs/development/vulkan-vega56-prefill.md) for the detailed record.
 
-## Fix and scope
+## Fix candidate and scope
 
-The fallback is enabled only for Windows, AMD's proprietary Vulkan driver, and GCN. It disables all Vulkan scalar Flash Attention dispatches on that combination and leaves other platforms and driver combinations unchanged.
-
-- Disables `GGML_OP_FLASH_ATTN_EXT` for AMD proprietary GCN devices on Windows.
-- Keeps Linux, RDNA, other vendors, and other Windows AMD driver implementations unchanged.
-- Uses the CPU fallback for attention. K/V cache and graph behavior are otherwise unchanged.
-- Provides `GGML_VK_FORCE_FA=1` only as an explicit diagnostic override.
-
-This is a targeted workaround in backend shader scheduling and load strategy. It does not modify model files or the GGUF format.
+The candidate changes only Vulkan FA scheduling for Windows with AMD's proprietary GCN driver and 256-dimensional F16 K/V. It does not disable FA or move attention to the CPU. Other devices keep their existing dispatch behavior.
 
 ## Validation status
 
-The Windows diagnostics below were collected before the current change, using a Radeon RX Vega, the AMD proprietary Vulkan driver, and Gemma 4 E2B Q4_K. With diagnostic logging enabled, `llama-bench -p 8192` reported 389.63 t/s with FA on and 1689.20 t/s with FA off. The output showed 256 VGPRs and non-zero scratch for some FA pipelines. Diagnostic logging affects timings, so these numbers establish the direction and scale of the regression, not production throughput.
+The Windows diagnostics below were collected before the current candidate, using a Radeon RX Vega, the AMD proprietary Vulkan driver, and Gemma 4 E2B Q4_K. With diagnostic logging enabled, `llama-bench -p 8192` reported 389.63 t/s with FA on and 1689.20 t/s with FA off. The output showed 256 VGPRs and non-zero scratch for some FA pipelines. Diagnostic logging affects timings, so these numbers establish the direction and scale of the regression, not production throughput.
 
-The current change has not yet been tested on the target Windows driver. Earlier user logs from build `70c6731` measured Qwen3.5-4B with FA on:
+The current candidate has not yet been tested on the target Windows driver. The backend now prints the Vulkan driver version to make the Windows/Linux comparison precise. Earlier user logs from build `70c6731` measured Qwen3.5-4B with FA on:
 
 | Prompt length | F16 KV | Q8_0 KV |
 |---:|---:|---:|

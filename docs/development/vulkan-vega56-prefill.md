@@ -6,21 +6,19 @@ On Radeon Vega 56 with the proprietary AMD Vulkan driver on Windows, long prompt
 
 ## Evidence
 
-The target Windows logs identify the scalar Flash Attention path as the main performance regression. With `llama-bench -p 8192`, FA on measured 389.63 t/s and FA off measured 1689.20 t/s. Vulkan timings show full-attention `FLASH_ATTN_EXT` operations growing to hundreds of milliseconds per call as the KV length approaches 8192.
+The target Windows logs identify the scalar Flash Attention path as the main performance regression. With `llama-bench -p 8192`, FA on measured 389.63 t/s and FA off measured 1689.20 t/s. Vulkan timings show full-attention `FLASH_ATTN_EXT` operations growing to hundreds of milliseconds per call as the KV length approaches 8192. The device reports no matrix cores and no integer dot product. FA uses a scalar kernel, while non-FA attention uses separate tiled matmul and softmax kernels.
 
-Pipeline statistics for the 8x32 tile reported 256 VGPRs and 672 to 1920 bytes of scratch for some variants. This indicates register spilling, so the 8x32 follow-up did not remove the register-pressure problem. The 16384-token A/B on build `79fb5c1` then measured 217.65 t/s with FA on and 1707.43 t/s with FA off, disproving tile tuning as a complete fix.
+Pipeline statistics reported 256 VGPRs and 672 to 1920 bytes of scratch for some variants, consistent with register spilling. Build `79fb5c1` combined a 4x32 tile with custom split-K and measured 217.65 t/s with FA on versus 1707.43 t/s with FA off at 16384 tokens. Since both scheduling changes were combined, that result did not isolate either change.
 
-The existing split-K heuristic normally splits only when the workgroup grid is too small to fill the GPU. Long prefill batches already create many query workgroups, so a workgroup may still scan the full KV range in one dispatch. That matches the long per-op durations in the capture. The Linux driver and compiler path differ, but no matching Linux pipeline data is available to establish which difference explains the platform gap.
+The mask-block skip optimization is also disabled for GCN when both K and V head dimensions are 256. The current candidate removes the custom split-K and 4x32 changes, restores the prior 8x16 specialization for Windows AMD proprietary GCN with 256-dimensional F16 K/V, and enables mask-block skip for that case. The exact Windows-versus-Linux driver/compiler difference is still unproven; the backend now logs Vulkan driver version to support a direct comparison.
 
-## Scope of the workaround
+## Scope of the candidate
 
-The fallback is limited to Windows with the proprietary AMD driver and GCN architecture. It rejects `GGML_OP_FLASH_ATTN_EXT` in Vulkan's `supports_op`, so the graph scheduler uses the existing CPU attention implementation instead of the broken Vulkan scalar shader. Linux, RDNA, other vendors, and other AMD Windows Vulkan drivers keep their existing behavior.
-
-Set `GGML_VK_FORCE_FA=1` to bypass this fallback for controlled driver diagnosis. It does not make FA the default on the affected device.
+The candidate keeps `GGML_OP_FLASH_ATTN_EXT` on Vulkan and changes only the dispatch and mask-skip selection for the target Windows GCN case. It does not fall back to CPU. Other devices keep their existing behavior.
 
 ## Validation status
 
-The diagnostic run used a Radeon RX Vega with the AMD proprietary Vulkan driver and Gemma 4 E2B Q4_K. Build `79fb5c1` measured 217.65 t/s with FA on and 1707.43 t/s with FA off at 16384 tokens. The tile and split-K candidate did not fix the problem. A Linux Vulkan build cannot validate Windows driver scheduling or generated VGPR/scratch statistics.
+The diagnostic run used a Radeon RX Vega with the AMD proprietary Vulkan driver and Gemma 4 E2B Q4_K. Build `79fb5c1` measured 217.65 t/s with FA on and 1707.43 t/s with FA off at 16384 tokens. The current candidate has not been built or benchmarked on the target Windows system. A Linux Vulkan build cannot validate Windows proprietary-driver scheduling or generated VGPR/scratch statistics.
 
 ## Reproducing the cache and prefill comparison
 

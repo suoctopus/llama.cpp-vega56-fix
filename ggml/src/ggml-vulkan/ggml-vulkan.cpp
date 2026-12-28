@@ -1432,6 +1432,24 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
         result.block_rows = std::min(result.block_rows, max_rows);
     }
 
+#ifdef _WIN32
+    if (device->driver_id == vk::DriverId::eAmdProprietary && device->architecture == AMD_GCN &&
+        device->fp16 && f32acc && k_type == GGML_TYPE_F16 && v_type == GGML_TYPE_F16 &&
+        hsk == 256 && hsv == 256 && n_rows > 8) {
+        vk_fa_tuning_params tuned = result;
+        tuned.block_rows = 8;
+        tuned.block_cols = 16;
+        tuned.row_split = 4;
+        tuned.workgroup_size = 256;
+        tuned.d_split = 16;
+        tuned.shmem_staging = 1;
+        tuned.limit_occupancy_shmem = 0;
+        if (ggml_vk_flash_attn_scalar_shmem_support(device, tuned, hsk, hsv, f32acc, k_type, v_type)) {
+            result = tuned;
+        }
+    }
+#endif
+
     // On AMD RDNA, for small head sizes and big batch size the shader uses few registers, so too many subgroups get scheduled
     // at once and end up thrashing the cache. Fix this by setting a large (unused) shmem buffer that reduces occupancy.
     // This targets an occupancy of 4 subgroups per SIMD.
@@ -6969,8 +6987,8 @@ static void ggml_vk_print_gpu_info(size_t idx) {
                      vk12_features.storageBuffer8BitAccess;
 
     std::string device_name = props2.properties.deviceName.data();
-    GGML_LOG_DEBUG("ggml_vulkan: %zu = %s (%s) | uma: %d | rebar: %d | fp16: %s | bf16: %d | fp8: %d | fp4: %d | warp size: %zu | shared memory: %d | int dot: %d | matrix cores: %s\n",
-              idx, device_name.c_str(), driver_props.driverName.data(), uma, rebar, fp16_str, bf16, fp8, fp4, subgroup_size,
+    GGML_LOG_DEBUG("ggml_vulkan: %zu = %s (%s, driver version: %u) | uma: %d | rebar: %d | fp16: %s | bf16: %d | fp8: %d | fp4: %d | warp size: %zu | shared memory: %d | int dot: %d | matrix cores: %s\n",
+              idx, device_name.c_str(), driver_props.driverName.data(), props2.properties.driverVersion, uma, rebar, fp16_str, bf16, fp8, fp4, subgroup_size,
               props2.properties.limits.maxComputeSharedMemorySize, integer_dot_product, matrix_cores.c_str());
 
     if (props2.properties.deviceType == vk::PhysicalDeviceType::eCpu) {
@@ -11789,7 +11807,11 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // With GQA every tile reads the mask opt bits of row block 0, so that block has to hold all query rows.
     bool use_mask_opt = mask && !use_sparse && (nem1 >= 32 || use_kv_rows) && (gqa_ratio == 1 || neq1 <= tuning_params.block_rows)
                         && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16
-                        && (ctx->device->architecture != vk_device_architecture::AMD_GCN || HSK > 256 || HSV > 256);
+                        && (ctx->device->architecture != AMD_GCN || HSK > 256 || HSV > 256
+#ifdef _WIN32
+                            || (ctx->device->driver_id == vk::DriverId::eAmdProprietary && HSK == 256 && HSV == 256)
+#endif
+                        );
     vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc,
                                                                    mask != nullptr, use_mask_opt, logit_softcap != 0, use_sparse, use_kv_rows, k_type_eff, v_type_eff,
                                                                    bias_bins, gqa_tok, fp8.mode != FA_FP8_NONE);
@@ -11955,6 +11977,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             }
         }
     }
+
+    VK_LOG_DEBUG("ggml_vk_flash_attn: path=" << (int)tuning_params.path << ", HSK=" << HSK << ", HSV=" << HSV
+                 << ", N=" << N << ", KV=" << KV << ", tile=" << Br << "x" << Bc << ", row_split=" << tuning_params.row_split
+                 << ", d_split=" << tuning_params.d_split << ", mask_opt=" << use_mask_opt << ", split_k=" << split_k);
 
     // Reserve space for split_k temporaries. For each split x batch, we need to store the O matrix (D x ne1)
     // and the per-row m and L values (ne1 rows). We store all the matrices first, followed by the rows.
@@ -20434,16 +20460,6 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             }
         case GGML_OP_FLASH_ATTN_EXT:
             {
-#ifdef _WIN32
-                static const bool force_fa = getenv("GGML_VK_FORCE_FA") != nullptr;
-                if (!force_fa && device->vendor_id == VK_VENDOR_ID_AMD &&
-                    device->driver_id == vk::DriverId::eAmdProprietary &&
-                    device->architecture == AMD_GCN) {
-                    // The proprietary AMD GCN Windows driver has unacceptable scalar FA
-                    // prefill stalls. Let the scheduler use the CPU fallback instead.
-                    return false;
-                }
-#endif
                 if (ggml_flash_attn_ext_has_bias(op) && !ggml_flash_attn_ext_bias_is_indexed(op)) {
                     return false;
                 }

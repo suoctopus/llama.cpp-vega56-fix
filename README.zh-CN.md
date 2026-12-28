@@ -27,34 +27,26 @@
 
 ## 根因与证据
 
-Windows 日志确认瓶颈在 scalar Flash Attention 路径，继续调 tile 不足以覆盖该驱动：
+现有日志确认瓶颈在 Vulkan scalar Flash Attention 路径，但还不能确定 Windows 与 Linux 的精确差异。Vega 56 报告 `matrix cores: none` 和 `int dot: 0`；FA 使用 scalar kernel，非 FA attention 则使用独立的 tiled matmul 和 softmax kernel。此外，现有条件会对 256 维 K/V head 的 GCN 设备关闭 FA mask block skip。
 
 - 目标 Radeon RX Vega 上运行 `llama-bench -p 8192`，FA 开为 389.63 t/s，FA 关为 1689.20 t/s。Vulkan timings 显示，KV 长度增至 8192 时，full-attention 的 `FLASH_ATTN_EXT` 单次调用已达数百毫秒。
-- 当前 8x32 tile 的 pipeline 统计仍显示部分 shader variant 使用 256 VGPR，并产生 672 到 1920 字节 scratch。因此加宽 tile 并没有消除寄存器 spill。
-- packed `uvec2` F16 load workaround 不足以替代 FA fallback；8x32 和 4x32 候选仍保留严重 spill 或明显性能回退。
-- 构建 `79fb5c1` 在 16384 token 的 A/B 测得 FA 开 217.65 t/s、FA 关 1707.43 t/s，证明继续调 tile 不能修复目标 Vega 56。
-- Linux 使用不同的 Vulkan shader compiler 和驱动代码生成路径，但没有对应 pipeline capture，因此具体编译器/JIT 差异仍未量测。
+- Pipeline 统计中部分 variant 使用 256 VGPR，并产生 672 到 1920 字节 scratch，与寄存器 spill 的现象一致。
+- 构建 `79fb5c1` 在 16384 token 的 A/B 测得 FA 开 217.65 t/s、FA 关 1707.43 t/s。该构建同时使用 4x32 tile 和自定义 split-K，无法区分单项调度变化的影响。
+- 上游 RDNA2 报告也观察到没有矩阵核心时 scalar FA 会随上下文长度显著变慢。其 4-row 结果可作为测试小 tile 的依据，但不能证明 Vega 56 已被修复。
 
-当前改动在 Windows + AMD proprietary GCN 设备上禁用 Vulkan Flash Attention，让图调度使用已稳定的 CPU fallback 路径。设置 `GGML_VK_FORCE_FA=1` 可强制恢复 FA，仅用于诊断。
+当前候选保留 Vulkan FA，不会把 attention 转移到 CPU。它移除已失败的 4x32/custom split-K 组合，为 Windows GCN 的 256 维 F16 K/V 恢复此前的 8x16 特化，启用该路径的 mask block skip，并输出 Vulkan driver version。尚未在目标 Windows 设备上测试。
 
 详细记录见 [Windows Vulkan prefill slowdown on Vega 56](docs/development/vulkan-vega56-prefill.md)。
 
-## 修复内容与适用范围
+## 修复候选与适用范围
 
-fallback 只在 Windows、AMD proprietary Vulkan driver 和 GCN 组合上启用。该组合会禁用 Vulkan scalar Flash Attention dispatch，其他平台和驱动组合保持原行为。
-
-- Windows 上 AMD proprietary GCN 禁用 `GGML_OP_FLASH_ATTN_EXT`。
-- Linux、RDNA、其他厂商和其他 Windows AMD 驱动实现保持原行为。
-- Attention 使用 CPU fallback；K/V cache 和 graph 结构不变。
-- `GGML_VK_FORCE_FA=1` 仅作为显式诊断开关。
-
-这是后端 shader 调度和加载策略的定向 workaround，不会修改模型文件或 GGUF 格式。
+候选改动只调整 Windows + AMD proprietary GCN + 256 维 F16 K/V 的 Vulkan FA 调度。它不会禁用 FA，也不会把 attention 转移到 CPU；其他设备的 dispatch 行为不变。
 
 ## 当前验证状态
 
-以下 Windows 诊断是在当前改动前收集，设备为 Radeon RX Vega，驱动为 AMD proprietary Vulkan，模型为 Gemma 4 E2B Q4_K。启用诊断日志后，`llama-bench -p 8192` 测得 FA 开为 389.63 t/s、FA 关为 1689.20 t/s；部分 FA pipeline 显示 256 VGPR 和非零 scratch。诊断日志会影响计时，因此这些数字用于确认差距，不代表正式吞吐。
+以下 Windows 诊断是在当前候选前收集，设备为 Radeon RX Vega，驱动为 AMD proprietary Vulkan，模型为 Gemma 4 E2B Q4_K。启用诊断日志后，`llama-bench -p 8192` 测得 FA 开为 389.63 t/s、FA 关为 1689.20 t/s；部分 FA pipeline 显示 256 VGPR 和非零 scratch。诊断日志会影响计时，因此这些数字用于确认差距，不代表正式吞吐。
 
-当前改动尚未在目标 Windows 驱动上测试。此前用户提供的 `70c6731` 构建日志对 Qwen3.5-4B、FA 开测得：
+当前候选尚未在目标 Windows 驱动上测试。后端现在会输出 Vulkan driver version，便于精确比较 Windows/Linux 驱动信息。此前用户提供的 `70c6731` 构建日志对 Qwen3.5-4B、FA 开测得：
 
 | 提示长度 | F16 KV | Q8_0 KV |
 |---:|---:|---:|
