@@ -35,7 +35,7 @@ const uint32_t cols_per_thread = Bc / cols_per_iter;
 const uint32_t num_subgroups = SubGroupSize == 0 ? 0 : WorkGroupSize / SubGroupSize;
 const uint32_t mask_iters = (Bc * Br + WorkGroupSize - 1) / WorkGroupSize;
 #ifndef MMQ
-const bool Q_REG_CACHE = Q_IN_REGS;
+const bool Q_REG_CACHE = Q_IN_REGS || AMD_WINDOWS_Q_REG;
 const bool V_PREFETCH = Q_IN_REGS;
 const bool USE_EXP2 = !LOGIT_SOFTCAP;
 #else
@@ -52,7 +52,26 @@ layout (binding = 1) readonly buffer K {float16_t data_k[];};
 layout (binding = 1) readonly buffer KV4 {f16vec4 data_kv4[];};
 layout (binding = 2) readonly buffer V {float16_t data_v[];};
 layout (binding = 2) readonly buffer VV4 {f16vec4 data_vv4[];};
+// The AMD Windows driver splits f16vec4 SSBO reads into four 16-bit loads.
+layout (binding = 1) readonly buffer KU2 {uvec2 data_ku2[];};
+layout (binding = 2) readonly buffer VU2 {uvec2 data_vu2[];};
 layout (binding = 3) readonly buffer M {float16_t data_m[];};
+
+FLOAT_TYPEV4 fa_unpack_f16x4(const uvec2 packed) {
+#ifdef FLOAT16
+    return FLOAT_TYPEV4(unpackFloat2x16(packed.x), unpackFloat2x16(packed.y));
+#else
+    return FLOAT_TYPEV4(unpackHalf2x16(packed.x), unpackHalf2x16(packed.y));
+#endif
+}
+
+FLOAT_TYPEV4 fa_load_k4(const uint idx) {
+    return AMD_WINDOWS_F16_U2 ? fa_unpack_f16x4(data_ku2[idx]) : FLOAT_TYPEV4(data_kv4[idx]);
+}
+
+FLOAT_TYPEV4 fa_load_v4(const uint idx) {
+    return AMD_WINDOWS_F16_U2 ? fa_unpack_f16x4(data_vu2[idx]) : FLOAT_TYPEV4(data_vv4[idx]);
+}
 
 // If SubGroupSize is set to 0 then only use shmem reductions
 const uint32_t tmpsh_size = (SubGroupSize > 0) ? (row_split == 1 ? num_subgroups * D_split : num_subgroups) : WorkGroupSize;
@@ -100,7 +119,7 @@ FLOAT_TYPEV4 load_v(uint32_t c_idx, uint32_t vcol, uint32_t d_idx, uint32_t v_of
         uint iqs = (coord % BLOCK_SIZE_V);
         Vf = dequantize4(ib, iqs, v_offset, BINDING_IDX_V);
     } else {
-        Vf = FLOAT_TYPEV4(data_vv4[v_offset / 4 + vcol * v_stride / 4 + d_idx]);
+        Vf = fa_load_v4(v_offset / 4 + vcol * v_stride / 4 + d_idx);
     }
     return kv_active ? Vf : FLOAT_TYPEV4(0);
 }
@@ -337,7 +356,7 @@ void main() {
                             uint iqs = (coord % BLOCK_SIZE_K);
                             K_Tf = dequantize4(ib, iqs, k_offset, BINDING_IDX_K);
                         } else {
-                            K_Tf = FLOAT_TYPEV4(data_kv4[k_offset / 4 + kcol * k_stride / 4 + d]);
+                            K_Tf = fa_load_k4(k_offset / 4 + kcol * k_stride / 4 + d);
                         }
                     }
 
@@ -393,7 +412,7 @@ void main() {
                         uint iqs = (coord % BLOCK_SIZE_K);
                         K_Tf = dequantize4(ib, iqs, k_offset, BINDING_IDX_K);
                     } else {
-                        K_Tf = FLOAT_TYPEV4(data_kv4[k_offset / 4 + kcol * k_stride / 4 + d * D_split + d_tid]);
+                        K_Tf = fa_load_k4(k_offset / 4 + kcol * k_stride / 4 + d * D_split + d_tid);
                     }
                     K_Tf = kv_active ? K_Tf : FLOAT_TYPEV4(0);
                     [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
@@ -419,7 +438,7 @@ void main() {
                         uint iqs = (coord % BLOCK_SIZE_K);
                         K_Tf = dequantize4(ib, iqs, k_offset, BINDING_IDX_K);
                     } else {
-                        K_Tf = FLOAT_TYPEV4(data_kv4[k_offset / 4 + kcol * k_stride / 4 + d * D_split + d_tid]);
+                        K_Tf = fa_load_k4(k_offset / 4 + kcol * k_stride / 4 + d * D_split + d_tid);
                     }
                     K_Tf = kv_active ? K_Tf : FLOAT_TYPEV4(0);
                     [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
@@ -582,7 +601,7 @@ void main() {
                             uint iqs = (coord % BLOCK_SIZE_V);
                             V_Tf = dequantize4(ib, iqs, v_offset, BINDING_IDX_V);
                         } else {
-                            V_Tf = FLOAT_TYPEV4(data_vv4[v_offset / 4 + vcol * v_stride / 4 + d]);
+                            V_Tf = fa_load_v4(v_offset / 4 + vcol * v_stride / 4 + d);
                         }
                     }
 

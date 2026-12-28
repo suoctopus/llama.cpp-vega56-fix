@@ -1447,6 +1447,25 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
         }
     }
 
+#ifdef _WIN32
+    if (device->driver_id == vk::DriverId::eAmdProprietary && device->architecture == AMD_GCN &&
+        device->fp16 && f32acc && k_type == GGML_TYPE_F16 && v_type == GGML_TYPE_F16 &&
+        hsk == 256 && hsv == 256 && n_rows > 8) {
+        // This tested tile avoids GCN register spills for 256-element heads.
+        vk_fa_tuning_params tuned = result;
+        tuned.block_rows = 8;
+        tuned.block_cols = 16;
+        tuned.row_split = 4;
+        tuned.workgroup_size = 256;
+        tuned.d_split = 16;
+        tuned.shmem_staging = 1;
+        tuned.limit_occupancy_shmem = 0;
+        if (ggml_vk_flash_attn_scalar_shmem_support(device, tuned, hsk, hsv, f32acc, k_type, v_type)) {
+            result = tuned;
+        }
+    }
+#endif
+
     return result;
 }
 
@@ -1643,12 +1662,28 @@ static constexpr uint32_t FA_FLAG_BIAS_STAGE = 256;
 static constexpr uint32_t FA_FLAG_KV_INTERLEAVE = 1024;
 // cm1 and cm2: native fp8 QK and PV MMA, K/V read straight from the e4m3 cache
 static constexpr uint32_t FA_FLAG_FP8 = 4096;
+static constexpr uint32_t FA_FLAG_AMD_WINDOWS_F16_U2 = 8192;
+static constexpr uint32_t FA_FLAG_AMD_WINDOWS_Q_REG = 16384;
 
 vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool aligned, bool f32acc,
                                                   bool use_mask, bool use_mask_opt, bool use_logit_softcap, bool use_sparse, bool use_kv_rows, ggml_type k_type, ggml_type v_type,
                                                   uint32_t bias_bins, uint32_t gqa_tok, bool use_fp8) {
     const bool old_amd_windows = device->vendor_id == VK_VENDOR_ID_AMD && device->driver_id == vk::DriverId::eAmdProprietary &&
                                  (device->architecture == AMD_GCN || device->architecture == AMD_RDNA1 || device->architecture == AMD_RDNA2);
+#ifdef _WIN32
+    const bool amd_windows_gcn = device->driver_id == vk::DriverId::eAmdProprietary && device->architecture == AMD_GCN;
+#else
+    const bool amd_windows_gcn = false;
+#endif
+    const bool amd_windows_scalar_f16 = amd_windows_gcn && params.path == FA_SCALAR &&
+                                       k_type == GGML_TYPE_F16 && v_type == GGML_TYPE_F16;
+    // Keep Q caching to the tested FP32 accumulation path; FP16 accumulation miscompiles on this driver.
+    const bool amd_windows_q_reg_128 = hsk == 128 && hsv == 128 && params.block_rows == 16 && params.row_split == 4;
+    const bool amd_windows_q_reg_256 = hsk == 256 && hsv == 256 && params.block_rows == 8 && params.block_cols == 16 &&
+                                       params.workgroup_size == 256 && params.d_split == 16 && params.row_split == 4 &&
+                                       params.shmem_staging;
+    const bool amd_windows_q_reg = amd_windows_scalar_f16 && device->fp16 && f32acc &&
+                                   (amd_windows_q_reg_128 || amd_windows_q_reg_256);
 
     uint32_t flags = (use_mask_opt      ? 1 : 0) |
                      (use_mask          ? 2 : 0) |
@@ -1660,7 +1695,9 @@ vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_
                      (params.flip_direct ? 128 : 0) |
                      (params.flip_no_prefetch ? 2048 : 0) |
                      (use_kv_rows       ? 512 : 0) |
-                     (use_fp8           ? FA_FLAG_FP8 : 0);
+                     (use_fp8           ? FA_FLAG_FP8 : 0) |
+                     (amd_windows_scalar_f16 ? FA_FLAG_AMD_WINDOWS_F16_U2 : 0) |
+                     (amd_windows_q_reg ? FA_FLAG_AMD_WINDOWS_Q_REG : 0);
 
     const uint32_t subgroup_size = params.disable_subgroups ? 0 : params.subgroup_size;
 
