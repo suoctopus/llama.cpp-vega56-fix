@@ -23,34 +23,37 @@
 
 - Windows 下使用 Radeon RX Vega 56 和 AMD 专有 Vulkan 驱动时，开启 `-fa on` 后，提示较长时预填充会明显卡顿，吞吐随上下文增长而异常下降。
 - 同一显卡在 Debian/Linux Vulkan 环境下没有观察到同样现象；关闭 Flash Attention 也可绕过问题。
-- 问题集中在 256 维 K/V attention head、F16 K/V cache 的 Vulkan scalar Flash Attention shader。它不是模型参数溢出或 KV cache 数值溢出。
+- 问题集中在 K/V attention head 较大（维度不小于 256）且 shader 按 F16 处理 K/V 的 Vulkan scalar Flash Attention 路径。Vulkan 先将某些 cache 类型反量化为 F16 时也可能走此路径。它不是模型参数溢出或 KV cache 数值溢出。
 
 ## 根因与证据
 
-目前证据指向 Windows AMD Vulkan 驱动为该 shader 变体生成的代码存在高寄存器压力和低效的 F16 向量读取：
+Windows 日志确认瓶颈在 scalar Flash Attention 路径，但此前的 tile 调整没有解决问题：
 
-- 一份 Windows pipeline 捕获中，较大的 16-row tile 使用 249 个 VGPR，并产生 736 字节 scratch；改成 8-row tile 后为 125 个 VGPR，且没有 scratch。寄存器不足时，shader 会把临时值 spill 到 scratch memory，再反复写入和读取。Flash Attention 在长提示中会多次访问不断增大的 K/V 数据，因此这类额外访存会放大为明显卡顿。
-- 该路径的 `f16vec4` storage-buffer load 在 Windows 驱动生成的代码中表现不佳。修复将同一组四个 half 值按 packed `uvec2` 读取，再显式解包，以避免原来的低效加载形式。
-- Linux 的 Vulkan 驱动和 shader compiler 路径不同，因此同一 GCN 硬件不一定出现相同的代码生成问题。
+- 目标 Radeon RX Vega 上运行 `llama-bench -p 8192`，FA 开为 389.63 t/s，FA 关为 1689.20 t/s。Vulkan timings 显示，KV 长度增至 8192 时，full-attention 的 `FLASH_ATTN_EXT` 单次调用已达数百毫秒。
+- 当前 8x32 tile 的 pipeline 统计仍显示部分 shader variant 使用 256 VGPR，并产生 672 到 1920 字节 scratch。因此加宽 tile 并没有消除寄存器 spill。
+- packed `uvec2` F16 load workaround 仍启用，但这些日志无法单独衡量它的效果。Linux 驱动和编译器差异仍可能解释平台差距；目前没有对应的 Linux pipeline capture 可比较。
 
-寄存器数据支持 spill 是主要瓶颈之一；此前 8x16 tile、packed load 和 Q-register caching 曾组合验证，但没有在目标 Vega 56 上逐项消融。当前 8x32 tile 是后续调优候选，尚未在目标驱动上跑基准。
+当前改动尝试 4x32 tile 以降低每个 workgroup 的寄存器使用，并以每个 split 64 个 KV block 为目标，同时将额外 partial-output buffer 限制在 64 MiB 内。这是根据 Windows 日志提出的新候选，仍需目标机器验证。
 
 详细记录见 [Windows Vulkan prefill slowdown on Vega 56](docs/development/vulkan-vega56-prefill.md)。
 
 ## 修复内容与适用范围
 
-调优只在 Windows、AMD proprietary Vulkan driver、GCN、K/V head size 均不小于 256、K/V cache 均为 F16、scalar Flash Attention 路径且 query tile 至少有 4 行时启用。tile 还需通过设备的 shared-memory 支持检查。更小的 query tile 和其他路径保持原有调优。
+调优只在 Windows、AMD proprietary Vulkan driver、GCN、K/V head size 均不小于 256、shader 中 K/V 数据为 F16、scalar Flash Attention 路径且 query tile 至少有 4 行时启用。tile 还需通过设备的 shared-memory 支持检查。更小的 query tile 和其他路径保持原有调优。
 
-- 选择 8 rows、32 columns、256-thread workgroup、沿用原有 dimension split、`row_split=4` 和 shared-memory staging，以降低 GCN 大 head attention shader 的寄存器压力，并减少 KV tile 数量。低行数 tile 继续使用原有 occupancy limiter，减少缓存争用。
+- 受影响的 scalar shader 选择 4 rows、32 columns、256-thread workgroup、沿用原有 dimension split、`row_split=4` 和 shared-memory staging。
+- 对长 Windows GCN F16 KV 扫描以每个 split 64 个 KV block 为目标，并将额外 partial-output buffer 限制在 64 MiB 内。其他路径保留原有基于 occupancy 的 split heuristic。
 - 对这个路径使用 packed `uvec2` F16 load 并显式解包。
 - 该 tile 使用 packed F16 load；只有精确匹配 Q-register tile 条件时才启用 Q-register caching。
-- 已撤销与该故障无关的 sparse MoE tile 修改和面向所有 GCN 的通用 row cap；此调优不改变 RDNA、其他平台、更小 head size 或 Q8 KV 路径的选择。
+- 已撤销与该故障无关的 sparse MoE tile 修改和面向所有 GCN 的通用 row cap；此调优不改变 RDNA、其他平台或更小 head size 的选择。其他 KV cache 类型仅在 Vulkan 将其反量化并路由到 F16 scalar 路径时受影响。
 
 这是后端 shader 调度和加载策略的定向 workaround，不会修改模型文件或 GGUF 格式。
 
 ## 当前验证状态
 
-Vulkan backend 在 Linux 构建通过，但这不能替代 Windows AMD 专有驱动验证。用户提供的目标 Vega 56 Windows 日志使用 `70c6731` 构建，启用 Flash Attention，对 Qwen3.5-4B 测得：
+以下 Windows 诊断是在当前改动前收集，设备为 Radeon RX Vega，驱动为 AMD proprietary Vulkan，模型为 Gemma 4 E2B Q4_K。启用诊断日志后，`llama-bench -p 8192` 测得 FA 开为 389.63 t/s、FA 关为 1689.20 t/s；部分 FA pipeline 显示 256 VGPR 和非零 scratch。诊断日志会影响计时，因此这些数字用于确认差距，不代表正式吞吐。
+
+当前改动尚未在目标 Windows 驱动上测试。此前用户提供的 `70c6731` 构建日志对 Qwen3.5-4B、FA 开测得：
 
 | 提示长度 | F16 KV | Q8_0 KV |
 |---:|---:|---:|
