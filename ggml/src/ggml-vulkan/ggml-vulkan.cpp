@@ -1448,22 +1448,6 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
         }
     }
 
-#ifdef _WIN32
-    if (device->driver_id == vk::DriverId::eAmdProprietary && device->architecture == AMD_GCN && device->fp16 &&
-        f32acc && k_type == GGML_TYPE_F16 && v_type == GGML_TYPE_F16 && hsk >= 256 && hsv >= 256 && n_rows >= 4) {
-        // Keep the row tile small to limit VGPR use and use a wider KV tile to reduce loop overhead.
-        vk_fa_tuning_params tuned = result;
-        tuned.block_rows          = 4;
-        tuned.block_cols          = 32;
-        tuned.row_split           = 4;
-        tuned.workgroup_size      = 256;
-        tuned.shmem_staging       = 1;
-        if (ggml_vk_flash_attn_scalar_shmem_support(device, tuned, hsk, hsv, f32acc, k_type, v_type)) {
-            result = tuned;
-        }
-    }
-#endif
-
     return result;
 }
 
@@ -11949,46 +11933,6 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         }
     }
 
-#ifdef _WIN32
-    if (!use_sparse && tuning_params.path == FA_SCALAR &&
-        ctx->device->driver_id == vk::DriverId::eAmdProprietary && ctx->device->architecture == AMD_GCN &&
-        f32acc && k_type_eff == GGML_TYPE_F16 && v_type_eff == GGML_TYPE_F16 &&
-        HSK >= 256 && HSV >= 256 && N >= 64) {
-        constexpr uint32_t max_kv_blocks_per_split = 64;
-        constexpr uint64_t max_split_k_bytes = 64ull * 1024 * 1024;
-        const uint32_t total_blocks = CEIL_DIV(KV, Bc);
-        const uint32_t bounded_split_k = std::max(1u, CEIL_DIV(total_blocks, max_kv_blocks_per_split));
-
-        if (bounded_split_k > split_k && ne1 > 0 && ne2 > 0 && ne3 > 0) {
-            uint64_t bytes_per_split = ((uint64_t)HSV + 2) * sizeof(float);
-            const uint64_t factors[] = { (uint64_t)ne1, (uint64_t)ne2, (uint64_t)ne3 };
-            bool fits = true;
-            for (const uint64_t factor : factors) {
-                if (factor == 0 || bytes_per_split > max_split_k_bytes / factor) {
-                    fits = false;
-                    break;
-                }
-                bytes_per_split *= factor;
-            }
-            if (fits) {
-                const uint32_t max_splits_by_size = (uint32_t)(max_split_k_bytes / bytes_per_split);
-                uint32_t candidate_split_k = std::min(bounded_split_k, max_splits_by_size);
-                while (candidate_split_k > split_k) {
-                    const uint32_t candidate_split_kv = ROUNDUP_POW2(
-                        std::max(1u, one_wave ? CEIL_DIV(KV, candidate_split_k) : KV / candidate_split_k), alignment);
-                    const uint32_t actual_split_k = CEIL_DIV(KV, candidate_split_kv);
-                    if (actual_split_k <= max_splits_by_size) {
-                        // Bound Windows GCN dispatch time when query rows already fill the GPU.
-                        split_k = candidate_split_k;
-                        break;
-                    }
-                    --candidate_split_k;
-                }
-            }
-        }
-    }
-#endif
-
     if (!use_sparse && split_k > 1) {
         // Try to evenly split KV into split_k chunks, but it needs to be a multiple
         // of "align", so recompute split_k based on that.
@@ -20490,6 +20434,16 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             }
         case GGML_OP_FLASH_ATTN_EXT:
             {
+#ifdef _WIN32
+                static const bool force_fa = getenv("GGML_VK_FORCE_FA") != nullptr;
+                if (!force_fa && device->vendor_id == VK_VENDOR_ID_AMD &&
+                    device->driver_id == vk::DriverId::eAmdProprietary &&
+                    device->architecture == AMD_GCN) {
+                    // The proprietary AMD GCN Windows driver has unacceptable scalar FA
+                    // prefill stalls. Let the scheduler use the CPU fallback instead.
+                    return false;
+                }
+#endif
                 if (ggml_flash_attn_ext_has_bias(op) && !ggml_flash_attn_ext_bias_is_indexed(op)) {
                     return false;
                 }

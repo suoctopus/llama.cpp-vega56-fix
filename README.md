@@ -27,25 +27,26 @@ The primary maintenance branch is `fix/vulkan-gcn-sparse-prefill`. The fix is de
 
 ## Root cause and evidence
 
-The Windows logs confirm that the scalar Flash Attention path is the bottleneck, but the earlier tile changes did not solve it:
+The Windows logs confirm that the scalar Flash Attention path is the bottleneck and that tile tuning cannot safely cover this driver:
 
 - On the target Radeon RX Vega system, `llama-bench -p 8192` reported 389.63 t/s with FA on and 1689.20 t/s with FA off. Vulkan timings show the full-attention `FLASH_ATTN_EXT` operations growing to hundreds of milliseconds per call as KV length reaches 8192.
 - Pipeline statistics for the current 8x32 tile still report 256 VGPRs and scratch usage of 672 to 1920 bytes for some shader variants. The wider tile therefore did not eliminate register spilling.
-- The packed `uvec2` F16 load workaround remains enabled, but these logs do not isolate its effect. Linux driver and compiler differences remain a plausible explanation for the platform gap; no Linux driver capture is available for this comparison.
+- The packed `uvec2` F16 load workaround cannot replace FA fallback because the 8x32 and 4x32 tuning candidates both retained severe spill or regressions.
+- The 16384-token A/B on build `79fb5c1` measured 217.65 t/s with FA on and 1707.43 t/s with FA off. This disproves tile tuning as the fix for the target Vega 56.
+- Linux uses different Vulkan shader compiler and driver code generation. No matching Linux pipeline capture is available, so the exact compiler/JIT difference remains unmeasured.
 
-The current change tests a 4x32 tile to reduce per-workgroup register use and targets 64 KV blocks per split, subject to a 64 MiB limit on the extra partial-output buffer. This is a new candidate based on the Windows logs and still needs target-device validation.
+The current change disables Vulkan Flash Attention for AMD proprietary GCN devices on Windows and lets the graph scheduler use the established CPU fallback path. `GGML_VK_FORCE_FA=1` restores the upstream/proprietary FA path for isolated diagnosis.
 
 See [Windows Vulkan prefill slowdown on Vega 56](docs/development/vulkan-vega56-prefill.md) for the detailed record.
 
 ## Fix and scope
 
-The tuning is enabled only for Windows, AMD's proprietary Vulkan driver, GCN, K/V head dimensions of at least 256, F16 K/V shader data, and the scalar Flash Attention path when the query tile has at least four rows. The tile must also pass the device shared-memory support check. Smaller query tiles and other paths keep their existing tuning.
+The fallback is enabled only for Windows, AMD's proprietary Vulkan driver, and GCN. It disables all Vulkan scalar Flash Attention dispatches on that combination and leaves other platforms and driver combinations unchanged.
 
-- Selects 4 rows, 32 columns, a 256-thread workgroup, the existing dimension split, `row_split=4`, and shared-memory staging for the affected scalar shader.
-- Splits long Windows GCN F16 KV scans toward 64 KV blocks per split, subject to a 64 MiB limit on the extra partial-output buffer. Other paths retain the existing occupancy-based split heuristic.
-- Uses packed `uvec2` F16 loads with explicit unpacking on this path.
-- Uses the packed F16 load path for this tile; Q-register caching remains disabled unless its exact tile conditions are met.
-- Reverts unrelated sparse MoE tile changes and a general row cap for all GCN devices. This tuning does not change tile selection for RDNA, other platforms, or smaller head sizes. Other KV cache types are affected only if Vulkan routes them through the F16 scalar path.
+- Disables `GGML_OP_FLASH_ATTN_EXT` for AMD proprietary GCN devices on Windows.
+- Keeps Linux, RDNA, other vendors, and other Windows AMD driver implementations unchanged.
+- Uses the CPU fallback for attention. K/V cache and graph behavior are otherwise unchanged.
+- Provides `GGML_VK_FORCE_FA=1` only as an explicit diagnostic override.
 
 This is a targeted workaround in backend shader scheduling and load strategy. It does not modify model files or the GGUF format.
 

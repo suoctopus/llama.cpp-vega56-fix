@@ -27,25 +27,26 @@
 
 ## 根因与证据
 
-Windows 日志确认瓶颈在 scalar Flash Attention 路径，但此前的 tile 调整没有解决问题：
+Windows 日志确认瓶颈在 scalar Flash Attention 路径，继续调 tile 不足以覆盖该驱动：
 
 - 目标 Radeon RX Vega 上运行 `llama-bench -p 8192`，FA 开为 389.63 t/s，FA 关为 1689.20 t/s。Vulkan timings 显示，KV 长度增至 8192 时，full-attention 的 `FLASH_ATTN_EXT` 单次调用已达数百毫秒。
 - 当前 8x32 tile 的 pipeline 统计仍显示部分 shader variant 使用 256 VGPR，并产生 672 到 1920 字节 scratch。因此加宽 tile 并没有消除寄存器 spill。
-- packed `uvec2` F16 load workaround 仍启用，但这些日志无法单独衡量它的效果。Linux 驱动和编译器差异仍可能解释平台差距；目前没有对应的 Linux pipeline capture 可比较。
+- packed `uvec2` F16 load workaround 不足以替代 FA fallback；8x32 和 4x32 候选仍保留严重 spill 或明显性能回退。
+- 构建 `79fb5c1` 在 16384 token 的 A/B 测得 FA 开 217.65 t/s、FA 关 1707.43 t/s，证明继续调 tile 不能修复目标 Vega 56。
+- Linux 使用不同的 Vulkan shader compiler 和驱动代码生成路径，但没有对应 pipeline capture，因此具体编译器/JIT 差异仍未量测。
 
-当前改动尝试 4x32 tile 以降低每个 workgroup 的寄存器使用，并以每个 split 64 个 KV block 为目标，同时将额外 partial-output buffer 限制在 64 MiB 内。这是根据 Windows 日志提出的新候选，仍需目标机器验证。
+当前改动在 Windows + AMD proprietary GCN 设备上禁用 Vulkan Flash Attention，让图调度使用已稳定的 CPU fallback 路径。设置 `GGML_VK_FORCE_FA=1` 可强制恢复 FA，仅用于诊断。
 
 详细记录见 [Windows Vulkan prefill slowdown on Vega 56](docs/development/vulkan-vega56-prefill.md)。
 
 ## 修复内容与适用范围
 
-调优只在 Windows、AMD proprietary Vulkan driver、GCN、K/V head size 均不小于 256、shader 中 K/V 数据为 F16、scalar Flash Attention 路径且 query tile 至少有 4 行时启用。tile 还需通过设备的 shared-memory 支持检查。更小的 query tile 和其他路径保持原有调优。
+fallback 只在 Windows、AMD proprietary Vulkan driver 和 GCN 组合上启用。该组合会禁用 Vulkan scalar Flash Attention dispatch，其他平台和驱动组合保持原行为。
 
-- 受影响的 scalar shader 选择 4 rows、32 columns、256-thread workgroup、沿用原有 dimension split、`row_split=4` 和 shared-memory staging。
-- 对长 Windows GCN F16 KV 扫描以每个 split 64 个 KV block 为目标，并将额外 partial-output buffer 限制在 64 MiB 内。其他路径保留原有基于 occupancy 的 split heuristic。
-- 对这个路径使用 packed `uvec2` F16 load 并显式解包。
-- 该 tile 使用 packed F16 load；只有精确匹配 Q-register tile 条件时才启用 Q-register caching。
-- 已撤销与该故障无关的 sparse MoE tile 修改和面向所有 GCN 的通用 row cap；此调优不改变 RDNA、其他平台或更小 head size 的选择。其他 KV cache 类型仅在 Vulkan 将其反量化并路由到 F16 scalar 路径时受影响。
+- Windows 上 AMD proprietary GCN 禁用 `GGML_OP_FLASH_ATTN_EXT`。
+- Linux、RDNA、其他厂商和其他 Windows AMD 驱动实现保持原行为。
+- Attention 使用 CPU fallback；K/V cache 和 graph 结构不变。
+- `GGML_VK_FORCE_FA=1` 仅作为显式诊断开关。
 
 这是后端 shader 调度和加载策略的定向 workaround，不会修改模型文件或 GGUF 格式。
 
