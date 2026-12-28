@@ -1449,18 +1449,15 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
     }
 
 #ifdef _WIN32
-    if (device->driver_id == vk::DriverId::eAmdProprietary && device->architecture == AMD_GCN &&
-        device->fp16 && f32acc && k_type == GGML_TYPE_F16 && v_type == GGML_TYPE_F16 &&
-        hsk == 256 && hsv == 256 && n_rows >= 4) {
-        // This tested tile avoids GCN register spills for 256-element heads.
+    if (device->driver_id == vk::DriverId::eAmdProprietary && device->architecture == AMD_GCN && device->fp16 &&
+        f32acc && k_type == GGML_TYPE_F16 && v_type == GGML_TYPE_F16 && hsk >= 256 && hsv >= 256 && n_rows >= 4) {
+        // Keep the row tile small to limit VGPR use and use a wider KV tile to reduce loop overhead.
         vk_fa_tuning_params tuned = result;
-        tuned.block_rows = 8;
-        tuned.block_cols = 16;
-        tuned.row_split = 4;
-        tuned.workgroup_size = 256;
-        tuned.d_split = 16;
-        tuned.shmem_staging = 1;
-        tuned.limit_occupancy_shmem = 0;
+        tuned.block_rows          = 8;
+        tuned.block_cols          = 32;
+        tuned.row_split           = 4;
+        tuned.workgroup_size      = 256;
+        tuned.shmem_staging       = 1;
         if (ggml_vk_flash_attn_scalar_shmem_support(device, tuned, hsk, hsv, f32acc, k_type, v_type)) {
             result = tuned;
         }

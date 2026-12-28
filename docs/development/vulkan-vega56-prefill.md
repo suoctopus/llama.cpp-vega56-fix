@@ -16,9 +16,9 @@ These are related driver-specific bottlenecks, but the available Vega 56 tests u
 
 ## Scope of the workaround
 
-The smaller Flash Attention tile is selected only on Windows with the proprietary AMD driver, GCN, 256-element K and V heads, F16 K/V cache, and the scalar FP32-accumulation path when the query tile has at least four rows. It uses 8 rows, 16 columns, a 256-thread workgroup, a 16-element dimension split, a row split of 4, and shared-memory staging. It is applied only when the device reports that the tile fits. Smaller query tiles keep their existing tuning.
+The Flash Attention tuning is selected only on Windows with the proprietary AMD driver, GCN, K and V head dimensions of at least 256, F16 K/V cache, and the scalar FP32-accumulation path when the query tile has at least four rows. The earlier tested tile used 8 rows and 16 columns for 256-element heads. The current follow-up candidate uses 8 rows, 32 columns, a 256-thread workgroup, the existing dimension split, a row split of 4, and shared-memory staging. For 256-element heads, that dimension split is 8. The wider KV tile is intended to reduce loop and dispatch overhead while retaining the lower row count, but it has not yet been benchmarked on the target driver; dimensions larger than 256 are also unverified. It is applied only when the device reports that the tile fits. Low-row tiles keep the existing GCN occupancy limiter to reduce cache thrashing, and smaller query tiles keep their existing tuning.
 
-Packed F16 loads are enabled for that Windows GCN scalar F16 path. Q-register caching is narrower: it is enabled only with the selected tile, FP16 support, and FP32 accumulation. Other platforms, drivers, head sizes, cache types, and Flash Attention paths keep their existing behavior.
+Packed F16 loads are enabled for that Windows GCN scalar F16 path. The Q-register cache remains limited to the exact 8x16 tile configuration. Other platforms, drivers, smaller head sizes, cache types, and Flash Attention paths keep their existing behavior.
 
 ## Reproducing the cache and prefill comparison
 

@@ -33,18 +33,18 @@
 - 该路径的 `f16vec4` storage-buffer load 在 Windows 驱动生成的代码中表现不佳。修复将同一组四个 half 值按 packed `uvec2` 读取，再显式解包，以避免原来的低效加载形式。
 - Linux 的 Vulkan 驱动和 shader compiler 路径不同，因此同一 GCN 硬件不一定出现相同的代码生成问题。
 
-寄存器数据支持 spill 是主要瓶颈之一，但 tile、packed load 和 Q-register caching 曾组合验证；目前没有在目标 Vega 56 上对每一项分别做消融测试。因此不能把总提升归功于单一改动，也不将驱动行为描述成所有 AMD GPU 或所有 shader 都有的问题。
+寄存器数据支持 spill 是主要瓶颈之一；此前 8x16 tile、packed load 和 Q-register caching 曾组合验证，但没有在目标 Vega 56 上逐项消融。当前 8x32 tile 是后续调优候选，尚未在目标驱动上跑基准。
 
 详细记录见 [Windows Vulkan prefill slowdown on Vega 56](docs/development/vulkan-vega56-prefill.md)。
 
 ## 修复内容与适用范围
 
-修复只在 Windows、AMD proprietary Vulkan driver、GCN、K/V head size 均为 256、K/V cache 均为 F16、scalar Flash Attention 路径且 query tile 至少有 4 行时启用。tile 还需通过设备的 shared-memory 支持检查。更小的 query tile 保持原有调优。
+调优只在 Windows、AMD proprietary Vulkan driver、GCN、K/V head size 均不小于 256、K/V cache 均为 F16、scalar Flash Attention 路径且 query tile 至少有 4 行时启用。tile 还需通过设备的 shared-memory 支持检查。更小的 query tile 和其他路径保持原有调优。
 
-- 选择 8 rows、16 columns、256-thread workgroup、`d_split=16`、`row_split=4` 和 shared-memory staging，以降低 GCN 256 维 attention shader 的寄存器压力。
+- 选择 8 rows、32 columns、256-thread workgroup、沿用原有 dimension split、`row_split=4` 和 shared-memory staging，以降低 GCN 大 head attention shader 的寄存器压力，并减少 KV tile 数量。低行数 tile 继续使用原有 occupancy limiter，减少缓存争用。
 - 对这个路径使用 packed `uvec2` F16 load 并显式解包。
-- 只有选中该 tile、设备支持 FP16、FP32 accumulation 等条件都满足时才开启 Q-register caching。
-- 已撤销与该故障无关的 sparse MoE tile 修改和面向所有 GCN 的通用 row cap；此修复不改变 RDNA、其他平台、其他 head size 或 Q8 KV 路径的选择。
+- 该 tile 使用 packed F16 load；只有精确匹配 Q-register tile 条件时才启用 Q-register caching。
+- 已撤销与该故障无关的 sparse MoE tile 修改和面向所有 GCN 的通用 row cap；此调优不改变 RDNA、其他平台、更小 head size 或 Q8 KV 路径的选择。
 
 这是后端 shader 调度和加载策略的定向 workaround，不会修改模型文件或 GGUF 格式。
 
@@ -92,7 +92,7 @@ git switch fix/vulkan-gcn-sparse-prefill
 git merge upstream/master
 ```
 
-如果 `upstream` remote 已存在，不要重复添加；先运行 `git remote -v` 确认。同步后重点检查 `ggml/src/ggml-vulkan/ggml-vulkan.cpp`、`ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp` 和 `ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl`，并确认 workaround 仍被限制在上述 Windows GCN 256 维 F16 scalar FA 条件下。
+如果 `upstream` remote 已存在，不要重复添加；先运行 `git remote -v` 确认。同步后重点检查 `ggml/src/ggml-vulkan/ggml-vulkan.cpp`、`ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp` 和 `ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl`，并确认调优仍被限制在上述 Windows GCN 大 head F16 scalar FA 条件下。
 
 ## 官方 llama.cpp
 
