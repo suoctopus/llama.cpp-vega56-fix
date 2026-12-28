@@ -11,6 +11,8 @@ on:
 jobs:
   build-windows-vulkan:
     runs-on: windows-2022
+    permissions:
+      contents: write
     steps:
       - name: Checkout llama.cpp with PR #34646
         uses: actions/checkout@v4
@@ -56,6 +58,18 @@ jobs:
           cmake --build build --config Release --parallel 4
           Get-ChildItem build\bin\Release
 
+      - name: Package release
+        id: package
+        shell: pwsh
+        run: |
+          $sourceSha = (git rev-parse --short=12 HEAD).Trim()
+          $tag = "vulkan-fix-$sourceSha-run${env:GITHUB_RUN_NUMBER}-attempt${env:GITHUB_RUN_ATTEMPT}"
+          $archive = "llama-win-vulkan-fa-fix-$sourceSha.zip"
+          Compress-Archive -Path "build/bin/Release/*" -DestinationPath $archive -CompressionLevel Optimal
+          "source_sha=$sourceSha" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "archive=$archive" >> $env:GITHUB_OUTPUT
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
@@ -63,5 +77,23 @@ jobs:
           path: |
             build/bin/Release/*.exe
             build/bin/Release/*.dll
+            ${{ steps.package.outputs.archive }}
           if-no-files-found: error
           retention-days: 30
+
+      - name: Create GitHub prerelease
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.package.outputs.tag }}
+          RELEASE_ARCHIVE: ${{ steps.package.outputs.archive }}
+          SOURCE_SHA: ${{ steps.package.outputs.source_sha }}
+        run: |
+          $title = "Vulkan Vega 56 fix $env:SOURCE_SHA (run $env:GITHUB_RUN_NUMBER)"
+          $notes = "Built from ggml-org/llama.cpp commit $env:SOURCE_SHA. Workflow run: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+          gh release create $env:RELEASE_TAG $env:RELEASE_ARCHIVE `
+            --repo $env:GITHUB_REPOSITORY `
+            --target $env:GITHUB_SHA `
+            --title $title `
+            --notes $notes `
+            --prerelease
