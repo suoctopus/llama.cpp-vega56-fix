@@ -1419,8 +1419,9 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
         result.shmem_staging = 0;
     }
 
-    // With head sizes above 128, 16 rows per workgroup spill registers on Qualcomm and AMD GCN.
-    if ((device->vendor_id == VK_VENDOR_ID_QUALCOMM || device->architecture == AMD_GCN) && (hsk > 128 || hsv > 128)) {
+    // With head sizes above 128, 16 rows per workgroup spill registers on Qualcomm and run about
+    // 40x slower; at large KV a single dispatch can then exceed the Windows GPU timeout.
+    if (device->vendor_id == VK_VENDOR_ID_QUALCOMM && (hsk > 128 || hsv > 128)) {
         uint32_t max_rows = 8;
 #ifdef __ANDROID__
         // Eight rows can still cause device loss during long prefill on Adreno.
@@ -1675,15 +1676,13 @@ vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_
 #else
     const bool amd_windows_gcn = false;
 #endif
-    const bool amd_windows_scalar_f16 = amd_windows_gcn && params.path == FA_SCALAR &&
+    const bool amd_windows_scalar_f16 = amd_windows_gcn && params.path == FA_SCALAR && hsk == 256 && hsv == 256 &&
                                        k_type == GGML_TYPE_F16 && v_type == GGML_TYPE_F16;
     // Keep Q caching to the tested FP32 accumulation path; FP16 accumulation miscompiles on this driver.
-    const bool amd_windows_q_reg_128 = hsk == 128 && hsv == 128 && params.block_rows == 16 && params.row_split == 4;
-    const bool amd_windows_q_reg_256 = hsk == 256 && hsv == 256 && params.block_rows == 8 && params.block_cols == 16 &&
+    const bool amd_windows_q_reg = amd_windows_scalar_f16 && device->fp16 && f32acc &&
+                                       params.block_rows == 8 && params.block_cols == 16 &&
                                        params.workgroup_size == 256 && params.d_split == 16 && params.row_split == 4 &&
                                        params.shmem_staging;
-    const bool amd_windows_q_reg = amd_windows_scalar_f16 && device->fp16 && f32acc &&
-                                   (amd_windows_q_reg_128 || amd_windows_q_reg_256);
 
     uint32_t flags = (use_mask_opt      ? 1 : 0) |
                      (use_mask          ? 2 : 0) |
@@ -3777,10 +3776,6 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
         std::vector<vk_tile_config> tc_id = {{s_warptile_id, s_wg_denoms, s_align}, {m_warptile_id, m_wg_denoms, m_align}, {l_warptile_id, l_wg_denoms, l_align}};
         std::vector<vk_tile_config> tc_mmqid = {{s_warptile_mmqid, s_mmq_wg_denoms, s_align}, {m_warptile_mmqid, m_mmq_wg_denoms, m_align}, {l_warptile_mmqid, l_mmq_wg_denoms, l_align}};
-        if (device->architecture == AMD_GCN && !device->coopmat_support && device->subgroup_size == 64) {
-            tc_mmqid[0] = {{64, 32, 16, 32, 32, 16, 2, 2, 2, 1, 64}, {32, 16, 1}, 32};
-            tc_mmqid[1] = {{64, 32, 32, 32, 32, 32, 2, 2, 2, 1, 64}, {32, 32, 1}, 32};
-        }
 
         if (device->fp16) {
             // FP16 subgroup path - with dot2 runtime selection
@@ -10175,15 +10170,12 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 
     const bool batch_aligned = ggml_vk_matmul_batch_aligned(ctx->device, qx_needs_dequant ? f16_type : src0->type, y_kernel_type,
                                                             ne02, stride_batch_x, ne12, stride_batch_y);
-    const uint32_t rows_per_expert = uint32_t(CEIL_DIV(nei0 * nei1, n_as));
-    const bool gcn_wave64_sparse = ctx->device->architecture == AMD_GCN &&
-                                   !ctx->device->coopmat_support && ctx->device->subgroup_size == 64;
-    const uint32_t n_for_tile = gcn_wave64_sparse ? rows_per_expert : nei1;
-    const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, y_kernel_type, ne01, n_for_tile, true));
+    const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, y_kernel_type, ne01, nei1, true));
     const bool aligned = quantize_y_fp8 ? ggml_vk_fp8_a_aligned(ctx->device, src0, fp8_a_index_size) :
                                         !quantize_y && ne10 == kpad && ne01 > 8 && nei1 > 8 && batch_aligned;
 
-    vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, y_kernel_type, ne01, n_for_tile, aligned, true, false, rows_per_expert);
+    const uint32_t rows_per_expert = uint32_t(CEIL_DIV(nei0 * nei1, n_as));
+    vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, y_kernel_type, ne01, nei1, aligned, true, false, rows_per_expert);
 
     const uint32_t bn = pipeline->wg_denoms[1];
     const uint64_t max_tiles = ggml_vk_mul_mat_id_max_tiles(n_as, nei0 * nei1, bn);
