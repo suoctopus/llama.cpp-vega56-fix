@@ -10,7 +10,9 @@ The target Windows logs identify the scalar Flash Attention path as the main per
 
 Pipeline statistics reported 256 VGPRs and 672 to 1920 bytes of scratch for some variants, consistent with register spilling. Build `79fb5c1` combined a 4x32 tile with custom split-K and measured 217.65 t/s with FA on versus 1707.43 t/s with FA off at 16384 tokens. Since both scheduling changes were combined, that result did not isolate either change.
 
-The mask-block skip optimization is also disabled for GCN when both K and V head dimensions are 256. The current candidate removes the custom split-K and 4x32 changes, restores the prior 8x16 specialization for Windows AMD proprietary GCN with 256-dimensional F16 K/V, and enables mask-block skip for that case. The exact Windows-versus-Linux driver/compiler difference is still unproven; the backend now logs Vulkan driver version to support a direct comparison.
+Gemma 4 shares KV across layers and prunes non-output tokens before the shared layers. During long-prompt evaluation this can leave those layers with only a few query rows while scanning a long KV history. This is a different FA workload from Qwen3.5 and explains why tuning that only applies to larger prefill batches could miss the affected Gemma path. The current candidate removes the custom split-K and 4x32 changes. For KV lengths of at least 1024, it selects tiles with 1 to 4 rows and 16 KV columns for up to 8 query rows, or 8 rows and 16 KV columns for larger query batches, on Windows AMD proprietary GCN with 256-dimensional F16 K/V. Both configurations use the existing Q-register shader variant.
+
+Mask-block skip has additional shape constraints and may remain off for the pruned shared-layer workload. The exact Windows-versus-Linux driver/compiler difference is still unproven; the backend logs driver version and actual FA dispatch dimensions to support diagnosis.
 
 ## Scope of the candidate
 

@@ -27,20 +27,20 @@ The primary maintenance branch is `fix/vulkan-gcn-sparse-prefill`. The fix is de
 
 ## Root cause and evidence
 
-The available logs identify the Vulkan scalar Flash Attention path as the bottleneck, but do not establish the exact Windows-versus-Linux cause. The Vega 56 reports `matrix cores: none` and `int dot: 0`; FA uses a scalar kernel while non-FA attention uses separate tiled matmul and softmax kernels. GCN devices with 256-dimensional K/V heads were also excluded from FA's mask-block skip optimization.
+The available logs identify the Vulkan scalar Flash Attention path as the bottleneck, but do not establish the exact Windows-versus-Linux cause. The Vega 56 reports `matrix cores: none` and `int dot: 0`; FA uses a scalar kernel while non-FA attention uses separate tiled matmul and softmax kernels. Gemma 4 also shares KV across layers and prunes non-output tokens before those layers, which can turn a long-prompt pass into a low-query-row, long-KV FA dispatch unlike Qwen3.5.
 
 - On the target Radeon RX Vega system, `llama-bench -p 8192` reported 389.63 t/s with FA on and 1689.20 t/s with FA off. Vulkan timings show full-attention `FLASH_ATTN_EXT` operations growing to hundreds of milliseconds per call as KV length reaches 8192.
 - Pipeline statistics reported 256 VGPRs and 672 to 1920 bytes of scratch for some variants, which is consistent with register spilling.
 - The 16384-token A/B on build `79fb5c1` measured 217.65 t/s with FA on and 1707.43 t/s with FA off. That build combined a 4x32 tile with custom split-K, so it did not isolate either scheduling change.
 - An upstream report on RDNA2 also measured scalar FA slowing sharply with context length when matrix cores were unavailable. Its 4-row result is useful evidence for testing smaller tiles, but it does not prove a Vega 56 fix.
 
-The current candidate keeps Vulkan FA enabled. It removes the failed 4x32/custom split-K combination, restores the prior 8x16 specialization for Windows GCN with 256-dimensional F16 K/V, enables mask-block skipping for that case, and logs the Vulkan driver version. It has not yet been benchmarked on the target Windows system.
+The current candidate keeps Vulkan FA enabled. It removes the failed 4x32/custom split-K combination and, for KV lengths of at least 1024, uses tiles with 1 to 4 rows for up to 8 query rows or 8 rows for larger query batches, all with 16 KV columns, on Windows GCN with 256-dimensional F16 K/V. Both variants use Q-register caching; the Vulkan driver version and actual FA dispatch shape are logged. It has not yet been benchmarked on the target Windows system.
 
 See [Windows Vulkan prefill slowdown on Vega 56](docs/development/vulkan-vega56-prefill.md) for the detailed record.
 
 ## Fix candidate and scope
 
-The candidate changes only Vulkan FA scheduling for Windows with AMD's proprietary GCN driver and 256-dimensional F16 K/V. It does not disable FA or move attention to the CPU. Other devices keep their existing dispatch behavior.
+The candidate changes only Vulkan FA scheduling for Windows with AMD's proprietary GCN driver and 256-dimensional F16 K/V. It does not disable FA or move attention to the CPU. Mask-block skip remains governed by the existing shape checks, since Gemma 4's pruned shared-layer path may have too few mask rows to use it. Other devices keep their existing dispatch behavior.
 
 ## Validation status
 

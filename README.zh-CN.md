@@ -27,20 +27,20 @@
 
 ## 根因与证据
 
-现有日志确认瓶颈在 Vulkan scalar Flash Attention 路径，但还不能确定 Windows 与 Linux 的精确差异。Vega 56 报告 `matrix cores: none` 和 `int dot: 0`；FA 使用 scalar kernel，非 FA attention 则使用独立的 tiled matmul 和 softmax kernel。此外，现有条件会对 256 维 K/V head 的 GCN 设备关闭 FA mask block skip。
+现有日志确认瓶颈在 Vulkan scalar Flash Attention 路径，但还不能确定 Windows 与 Linux 的精确差异。Vega 56 报告 `matrix cores: none` 和 `int dot: 0`；FA 使用 scalar kernel，非 FA attention 则使用独立的 tiled matmul 和 softmax kernel。Gemma 4 还会跨层共享 KV，并在这些层前裁掉非输出 token，因此长提示处理可能变成 query 行数很少、KV 很长的 FA dispatch，这与 Qwen3.5 不同。
 
 - 目标 Radeon RX Vega 上运行 `llama-bench -p 8192`，FA 开为 389.63 t/s，FA 关为 1689.20 t/s。Vulkan timings 显示，KV 长度增至 8192 时，full-attention 的 `FLASH_ATTN_EXT` 单次调用已达数百毫秒。
 - Pipeline 统计中部分 variant 使用 256 VGPR，并产生 672 到 1920 字节 scratch，与寄存器 spill 的现象一致。
 - 构建 `79fb5c1` 在 16384 token 的 A/B 测得 FA 开 217.65 t/s、FA 关 1707.43 t/s。该构建同时使用 4x32 tile 和自定义 split-K，无法区分单项调度变化的影响。
 - 上游 RDNA2 报告也观察到没有矩阵核心时 scalar FA 会随上下文长度显著变慢。其 4-row 结果可作为测试小 tile 的依据，但不能证明 Vega 56 已被修复。
 
-当前候选保留 Vulkan FA，不会把 attention 转移到 CPU。它移除已失败的 4x32/custom split-K 组合，为 Windows GCN 的 256 维 F16 K/V 恢复此前的 8x16 特化，启用该路径的 mask block skip，并输出 Vulkan driver version。尚未在目标 Windows 设备上测试。
+当前候选保留 Vulkan FA，不会把 attention 转移到 CPU。它移除已失败的 4x32/custom split-K 组合；KV 长度至少 1024 时，Windows GCN 的 256 维 F16 K/V 在最多 8 个 query 行时使用 1 至 4 行、16 个 KV 列的 tile，较大 batch 使用 8 行、16 个 KV 列的 tile，两者都启用 Q-register caching。日志会显示 Vulkan driver version 和实际 FA dispatch shape。尚未在目标 Windows 设备上测试。
 
 详细记录见 [Windows Vulkan prefill slowdown on Vega 56](docs/development/vulkan-vega56-prefill.md)。
 
 ## 修复候选与适用范围
 
-候选改动只调整 Windows + AMD proprietary GCN + 256 维 F16 K/V 的 Vulkan FA 调度。它不会禁用 FA，也不会把 attention 转移到 CPU；其他设备的 dispatch 行为不变。
+候选改动只调整 Windows + AMD proprietary GCN + 256 维 F16 K/V 的 Vulkan FA 调度。它不会禁用 FA，也不会把 attention 转移到 CPU。mask-block skip 仍使用现有 shape 条件，因为 Gemma 4 的共享层裁剪后可能没有足够多的 mask 行来启用此优化；其他设备的 dispatch 行为不变。
 
 ## 当前验证状态
 

@@ -1432,24 +1432,6 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
         result.block_rows = std::min(result.block_rows, max_rows);
     }
 
-#ifdef _WIN32
-    if (device->driver_id == vk::DriverId::eAmdProprietary && device->architecture == AMD_GCN &&
-        device->fp16 && f32acc && k_type == GGML_TYPE_F16 && v_type == GGML_TYPE_F16 &&
-        hsk == 256 && hsv == 256 && n_rows > 8) {
-        vk_fa_tuning_params tuned = result;
-        tuned.block_rows = 8;
-        tuned.block_cols = 16;
-        tuned.row_split = 4;
-        tuned.workgroup_size = 256;
-        tuned.d_split = 16;
-        tuned.shmem_staging = 1;
-        tuned.limit_occupancy_shmem = 0;
-        if (ggml_vk_flash_attn_scalar_shmem_support(device, tuned, hsk, hsv, f32acc, k_type, v_type)) {
-            result = tuned;
-        }
-    }
-#endif
-
     // On AMD RDNA, for small head sizes and big batch size the shader uses few registers, so too many subgroups get scheduled
     // at once and end up thrashing the cache. Fix this by setting a large (unused) shmem buffer that reduces occupancy.
     // This targets an occupancy of 4 subgroups per SIMD.
@@ -1465,6 +1447,25 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
             result.limit_occupancy_shmem = (n_rows < 4 ? 14 : 26) * 1024 / 4 / 4;
         }
     }
+
+#ifdef _WIN32
+    if (device->driver_id == vk::DriverId::eAmdProprietary && device->architecture == AMD_GCN && device->fp16 &&
+        f32acc && k_type == GGML_TYPE_F16 && v_type == GGML_TYPE_F16 && hsk == 256 && hsv == 256 && n_kv >= 1024 &&
+        n_rows > 0) {
+        // Shared-KV workloads can prefill only their selected output rows.
+        vk_fa_tuning_params tuned   = result;
+        tuned.block_rows            = n_rows <= 2 ? n_rows : (n_rows <= 8 ? 4 : 8);
+        tuned.block_cols            = 16;
+        tuned.row_split             = tuned.block_rows < 4 ? 1 : 4;
+        tuned.workgroup_size        = 256;
+        tuned.d_split               = 16;
+        tuned.shmem_staging         = 1;
+        tuned.limit_occupancy_shmem = 0;
+        if (ggml_vk_flash_attn_scalar_shmem_support(device, tuned, hsk, hsv, f32acc, k_type, v_type)) {
+            result = tuned;
+        }
+    }
+#endif
 
     return result;
 }
@@ -1676,12 +1677,11 @@ vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_
     const bool amd_windows_gcn = false;
 #endif
     const bool amd_windows_scalar_f16 = amd_windows_gcn && params.path == FA_SCALAR && hsk == 256 && hsv == 256 &&
-                                       k_type == GGML_TYPE_F16 && v_type == GGML_TYPE_F16;
-    // Keep Q caching to the tested FP32 accumulation path; FP16 accumulation miscompiles on this driver.
-    const bool amd_windows_q_reg = amd_windows_scalar_f16 && device->fp16 && f32acc &&
-                                       params.block_rows == 8 && params.block_cols == 16 &&
-                                       params.workgroup_size == 256 && params.d_split == 16 && params.row_split == 4 &&
-                                       params.shmem_staging;
+                                        k_type == GGML_TYPE_F16 && v_type == GGML_TYPE_F16;
+    // Keep Q caching to FP32 accumulation; FP16 accumulation miscompiles on this driver.
+    const bool amd_windows_q_reg = amd_windows_scalar_f16 && device->fp16 && f32acc && params.block_rows <= 8 &&
+                                   params.block_cols == 16 && params.workgroup_size == 256 && params.d_split == 16 &&
+                                   params.row_split == (params.block_rows < 4 ? 1 : 4) && params.shmem_staging;
 
     uint32_t flags = (use_mask_opt      ? 1 : 0) |
                      (use_mask          ? 2 : 0) |
@@ -11805,13 +11805,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // Only use mask opt when the mask is fairly large. This hasn't been tuned extensively.
     // K/V row lists often end in padding that the mask hides, so use it for them even with few rows per list.
     // With GQA every tile reads the mask opt bits of row block 0, so that block has to hold all query rows.
-    bool use_mask_opt = mask && !use_sparse && (nem1 >= 32 || use_kv_rows) && (gqa_ratio == 1 || neq1 <= tuning_params.block_rows)
-                        && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16
-                        && (ctx->device->architecture != AMD_GCN || HSK > 256 || HSV > 256
-#ifdef _WIN32
-                            || (ctx->device->driver_id == vk::DriverId::eAmdProprietary && HSK == 256 && HSV == 256)
-#endif
-                        );
+    bool use_mask_opt = mask && !use_sparse && (nem1 >= 32 || use_kv_rows) &&
+                        (gqa_ratio == 1 || neq1 <= tuning_params.block_rows) && nem0 * nem1 > 32768 &&
+                        nem0 >= tuning_params.block_cols * 16 &&
+                        (ctx->device->architecture != AMD_GCN || HSK > 256 || HSV > 256);
     vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc,
                                                                    mask != nullptr, use_mask_opt, logit_softcap != 0, use_sparse, use_kv_rows, k_type_eff, v_type_eff,
                                                                    bias_bins, gqa_tok, fp8.mode != FA_FP8_NONE);
@@ -11978,9 +11975,14 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         }
     }
 
-    VK_LOG_DEBUG("ggml_vk_flash_attn: path=" << (int)tuning_params.path << ", HSK=" << HSK << ", HSV=" << HSV
-                 << ", N=" << N << ", KV=" << KV << ", tile=" << Br << "x" << Bc << ", row_split=" << tuning_params.row_split
-                 << ", d_split=" << tuning_params.d_split << ", mask_opt=" << use_mask_opt << ", split_k=" << split_k);
+    VK_LOG_DEBUG("ggml_vk_flash_attn: path=" << (tuning_params.path == FA_SCALAR   ? "scalar" :
+                                                 tuning_params.path == FA_COOPMAT1 ? "coopmat1" :
+                                                                                     "coopmat2")
+                                             << ", HSK=" << HSK << ", HSV=" << HSV << ", query_rows=" << neq1
+                                             << ", mask_rows=" << nem1 << ", N=" << N << ", gqa_ratio=" << gqa_ratio
+                                             << ", KV=" << KV << ", tile=" << Br << "x" << Bc << ", row_split="
+                                             << tuning_params.row_split << ", d_split=" << tuning_params.d_split
+                                             << ", mask_opt=" << use_mask_opt << ", split_k=" << split_k);
 
     // Reserve space for split_k temporaries. For each split x batch, we need to store the O matrix (D x ne1)
     // and the per-row m and L values (ne1 rows). We store all the matrices first, followed by the rows.
