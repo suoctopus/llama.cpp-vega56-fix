@@ -4,26 +4,33 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "llama.cpp ref to build (default: PR #34646 head)"
+        description: "要编译的分支/Tag/Commit（默认：fix/vulkan-gcn-sparse-prefill）"
         required: false
-        default: "refs/pull/34646/head"
+        default: "fix/vulkan-gcn-sparse-prefill"
 
 jobs:
   build-windows-vulkan:
     runs-on: windows-2022
     steps:
-      - name: Checkout llama.cpp with PR #34646
+      - name: Checkout branch
         uses: actions/checkout@v4
         with:
-          repository: ggml-org/llama.cpp
-          ref: ${{ inputs.ref }}
+          ref: ${{ inputs.ref || 'fix/vulkan-gcn-sparse-prefill' }}
           fetch-depth: 1
 
-      - name: Show commit and verify patch
+      - name: Show commit info
         shell: pwsh
         run: |
+          git branch -a
           git log -1 --oneline
-          Select-String -Path "ggml/src/ggml-vulkan/ggml-vulkan.cpp" -Pattern "AMD_GCN" | Select-Object -First 5
+          if (Test-Path "ggml/src/ggml-vulkan/ggml-vulkan.cpp") {
+            $found = Select-String -Path "ggml/src/ggml-vulkan/ggml-vulkan.cpp" -Pattern "AMD_GCN"
+            if ($found) {
+              $found | Select-Object -First 5
+            } else {
+              Write-Host "AMD_GCN not found (building current repository code as-is)."
+            }
+          }
 
       - name: Install Vulkan SDK
         shell: pwsh
@@ -59,7 +66,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: llama-win-vulkan-fa-fix
+          name: llama-win-vulkan-x64
           path: |
             build/bin/Release/*.exe
             build/bin/Release/*.dll
