@@ -1470,6 +1470,24 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
             if (!valid) {
                 result = base;
             }
+        } else if ((hsk >= 128 || hsv >= 128) && n_rows > 8 && result.subgroup_size == 64 && result.row_split == 4) {
+            // Prefill on GCN with 128-wide heads: the same 16-row staged tile as 256-wide heads
+            // cuts repeated global K/V reads while staying inside the 32 KiB shared memory limit.
+            const vk_fa_tuning_params base = result;
+            result.d_split = 16;
+            result.block_rows = 16;
+            result.block_cols = 32;
+            result.row_split = 8;
+            result.shmem_staging = 1;
+            result.workgroup_size = result.subgroup_size * 8;
+
+            const bool valid = (hsk % 64 == 0) && (hsv % 64 == 0) &&
+                               result.workgroup_size <= device->properties.limits.maxComputeWorkGroupInvocations &&
+                               result.workgroup_size <= device->properties.limits.maxComputeWorkGroupSize[0] &&
+                               ggml_vk_flash_attn_scalar_shmem_support(device, result, hsk, hsv, f32acc, k_type, v_type);
+            if (!valid) {
+                result = base;
+            }
         }
     }
 #endif
