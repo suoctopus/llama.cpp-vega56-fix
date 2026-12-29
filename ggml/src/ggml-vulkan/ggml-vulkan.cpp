@@ -11931,10 +11931,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 #ifdef _WIN32
     amd_gcn_split_k_limit = !use_sparse && tuning_params.path == FA_SCALAR &&
                             ctx->device->driver_id == vk::DriverId::eAmdProprietary &&
-                            ctx->device->architecture == AMD_GCN && (HSK > 128 || HSV > 128) && KV >= 8192;
+                            ctx->device->architecture == AMD_GCN && (HSK > 128 || HSV > 128) && KV >= 4096;
     if (amd_gcn_split_k_limit) {
         // Bound each workgroup's serial KV scan to reduce long-running GPU work on Windows GCN.
-        split_k = std::max(split_k, CEIL_DIV(KV, 4096u));
+        split_k = std::max(split_k, CEIL_DIV(KV, 2048u));
     }
 #endif
 
@@ -11976,10 +11976,16 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // For L/M, the order is (inner to outer) [ne1, k, ne2, ne3].
     uint64_t split_k_size =
         split_k > 1 ? (HSV * ne1 * sizeof(float) + ne1 * sizeof(float) * 2) * split_k * ne2 * ne3 : 0;
+    if (split_k_size > ctx->device->properties.limits.maxStorageBufferRange) {
+        GGML_ABORT("Requested preallocation size is too large");
+    }
     if (amd_gcn_split_k_limit && split_k_size > 0) {
         // Grow the split-K scratch in 16 MiB steps to avoid rebuilding and synchronizing it at every KV threshold.
         constexpr uint64_t step = 16 * 1024 * 1024;
-        split_k_size            = CEIL_DIV(split_k_size, step) * step;
+        const uint64_t     rounded_size = CEIL_DIV(split_k_size, step) * step;
+        if (rounded_size <= ctx->device->properties.limits.maxStorageBufferRange) {
+            split_k_size = rounded_size;
+        }
     }
     if (split_k_size > ctx->device->properties.limits.maxStorageBufferRange) {
         GGML_ABORT("Requested preallocation size is too large");
