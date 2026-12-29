@@ -17,7 +17,7 @@
 
 This repository is a focused fix derived from the official [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp). It targets severe long-prompt prefill slowdowns on Windows with a Radeon RX Vega 56, AMD's proprietary Vulkan driver, and Flash Attention enabled. It is not a new inference engine and it is not the official llama.cpp repository; apart from the changes listed below, it continues to use upstream llama.cpp.
 
-The default and maintenance branch is `fix/vulkan-gcn-fa-512-prefill`. The branch name is historical: the work started with 512-wide attention heads, then grew to cover 256-wide and 128-wide heads as well. All ongoing development happens on this branch. The repository keeps only this branch and `master`.
+The default and maintenance branch is `fix/vulkan-gcn-fa-prefill`. The branch name reflects the scope: a general Windows Vulkan GCN Flash Attention prefill fix covering 128-, 256-, and 512-wide heads. All ongoing development happens on this branch. The repository keeps only this branch and `master`.
 
 The guiding rule for this fork is **minimal diff against `master`**: all non-prefill code stays aligned with upstream. The only code difference against `master` is the Windows AMD proprietary Vulkan GCN scalar Flash Attention prefill tuning in:
 
@@ -217,7 +217,7 @@ This branch only changes Windows AMD proprietary Vulkan GCN behavior. Linux Vulk
 
 ### GitHub Actions build workflow
 
-The `.github/workflows/build-win.yml` workflow builds the default branch `fix/vulkan-gcn-fa-512-prefill` on manual `workflow_dispatch`. The `ref` input defaults to `fix/vulkan-gcn-fa-512-prefill`; pass another branch, tag, or commit only when explicitly testing a different ref.
+The `.github/workflows/build-win.yml` workflow builds the default branch `fix/vulkan-gcn-fa-prefill` on manual `workflow_dispatch`. The `ref` input defaults to `fix/vulkan-gcn-fa-prefill`; pass another branch, tag, or commit only when explicitly testing a different ref.
 
 The workflow runs on `windows-2022`, installs Vulkan SDK `1.4.357.0`, and configures a universal x64 Vulkan Release build:
 
@@ -267,7 +267,7 @@ Also record GPU core/HBM clocks, power, temperature, and peak dedicated memory w
 
 ## Repository layout and maintenance policy
 
-- Main working branch: `fix/vulkan-gcn-fa-512-prefill` (default branch).
+- Main working branch: `fix/vulkan-gcn-fa-prefill` (default branch).
 - Reference branch: `master` (upstream-aligned base, kept in this repository).
 - Only two branches remain: this branch and `master`.
 - Code changes versus `master` are limited to Windows Vulkan GCN scalar FA prefill logic in the three files listed in [About this fork](#about-this-fork).
@@ -277,14 +277,14 @@ Also record GPU core/HBM clocks, power, temperature, and peak dedicated memory w
 
 ## Syncing with upstream llama.cpp
 
-The Windows build workflow checks out this repository and builds `fix/vulkan-gcn-fa-512-prefill`; it does not build upstream `master` directly. Treat upstream `master` only as an update source: merge it into this branch, resolve Vulkan-related conflicts, then build and regression-test on Windows Vega 56.
+The Windows build workflow checks out this repository and builds `fix/vulkan-gcn-fa-prefill`; it does not build upstream `master` directly. Treat upstream `master` only as an update source: merge it into this branch, resolve Vulkan-related conflicts, then build and regression-test on Windows Vega 56.
 
 This repository retains upstream code history. After adding the upstream remote for the first time, sync with:
 
 ```sh
 git remote add upstream https://github.com/ggml-org/llama.cpp.git
 git fetch upstream
-git switch fix/vulkan-gcn-fa-512-prefill
+git switch fix/vulkan-gcn-fa-prefill
 git merge upstream/master
 ```
 

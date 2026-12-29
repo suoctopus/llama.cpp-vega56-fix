@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "Repository ref to build (default: fix/vulkan-gcn-fa-512-prefill)"
+        description: "Repository ref to build (default: fix/vulkan-gcn-fa-prefill)"
         required: false
-        default: "fix/vulkan-gcn-fa-512-prefill"
+        default: "fix/vulkan-gcn-fa-prefill"
 
 jobs:
   build-windows-vulkan:
@@ -17,7 +17,7 @@ jobs:
       - name: Checkout repository ref
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || 'fix/vulkan-gcn-fa-512-prefill' }}
+          ref: ${{ inputs.ref || 'fix/vulkan-gcn-fa-prefill' }}
           fetch-depth: 1
 
       - name: Show commit and verify patch

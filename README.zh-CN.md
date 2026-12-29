@@ -17,7 +17,7 @@
 
 本仓库是从官方 [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) 派生的定向修复，重点解决 Windows 平台 Radeon RX Vega 56 使用 AMD 专有 Vulkan 驱动、开启 Flash Attention 后，长提示预填充异常变慢或卡住的问题。它不是新的推理引擎，也不是 llama.cpp 官方仓库；除下文列出的修改外，其余功能继续沿用上游 llama.cpp。
 
-默认分支和主要维护分支为 `fix/vulkan-gcn-fa-512-prefill`。该分支名是历史遗留：工作最初从 512 宽 head 开始，后来扩展到 256 宽和 128 宽 head。后续开发都在该分支内进行，仓库中只保留这个分支和 `master`。
+默认分支和主要维护分支为 `fix/vulkan-gcn-fa-prefill`。分支名直接体现范围：这是一个覆盖 128、256、512 宽 head 的通用 Windows Vulkan GCN Flash Attention 预填充修复。后续开发都在该分支内进行，仓库中只保留这个分支和 `master`。
 
 本分支遵循**相对 `master` 最小化差异**的原则：所有与预填充性能无关的代码都保持与上游一致。相对 `master` 的代码差异仅限以下三个文件中的 Windows AMD 专有 Vulkan GCN scalar Flash Attention 预填充调优：
 
@@ -217,7 +217,7 @@ U2 F16 加载兼容只适用于 head 维度恰好为 256 或 512 的 scalar F16 
 
 ### GitHub Actions 构建 workflow
 
-`.github/workflows/build-win.yml` 在手动 `workflow_dispatch` 时默认构建 `fix/vulkan-gcn-fa-512-prefill`。`ref` 输入默认值为 `fix/vulkan-gcn-fa-512-prefill`；只有明确需要测试其他 ref 时才传入其他分支、tag 或 commit。
+`.github/workflows/build-win.yml` 在手动 `workflow_dispatch` 时默认构建 `fix/vulkan-gcn-fa-prefill`。`ref` 输入默认值为 `fix/vulkan-gcn-fa-prefill`；只有明确需要测试其他 ref 时才传入其他分支、tag 或 commit。
 
 Workflow 运行在 `windows-2022`，安装 Vulkan SDK `1.4.357.0`，并配置通用 x64 Vulkan Release 构建：
 
@@ -267,7 +267,7 @@ Workflow 运行在 `windows-2022`，安装 Vulkan SDK `1.4.357.0`，并配置通
 
 ## 仓库结构与维护约定
 
-- 主要工作分支：`fix/vulkan-gcn-fa-512-prefill`（默认分支）。
+- 主要工作分支：`fix/vulkan-gcn-fa-prefill`（默认分支）。
 - 参考分支：`master`（与上游对齐的基准，保留在本仓库中）。
 - 仓库中只保留这两个分支：本分支和 `master`。
 - 相对 `master` 的代码修改仅限 [本项目是什么](#本项目是什么) 中列出的三个文件中的 Windows Vulkan GCN scalar FA 预填充逻辑。
@@ -277,14 +277,14 @@ Workflow 运行在 `windows-2022`，安装 Vulkan SDK `1.4.357.0`，并配置通
 
 ## 与官方 llama.cpp 同步
 
-Windows 构建 workflow 会 checkout 本仓库并默认构建 `fix/vulkan-gcn-fa-512-prefill`，不会直接构建上游 `master`。上游 `master` 仅作为更新来源：将其合并到本分支，解决 Vulkan 相关冲突后，再从本分支构建并在 Windows Vega 56 上回归测试。
+Windows 构建 workflow 会 checkout 本仓库并默认构建 `fix/vulkan-gcn-fa-prefill`，不会直接构建上游 `master`。上游 `master` 仅作为更新来源：将其合并到本分支，解决 Vulkan 相关冲突后，再从本分支构建并在 Windows Vega 56 上回归测试。
 
 本仓库保留上游代码历史。首次添加上游 remote 后，可按以下方式同步：
 
 ```sh
 git remote add upstream https://github.com/ggml-org/llama.cpp.git
 git fetch upstream
-git switch fix/vulkan-gcn-fa-512-prefill
+git switch fix/vulkan-gcn-fa-prefill
 git merge upstream/master
 ```
 
