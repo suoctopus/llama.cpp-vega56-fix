@@ -75,6 +75,19 @@ For 256-wide heads during prefill (`n_rows > 8`) on subgroup size 64 systems, th
 
 The taller tile with shared-memory K/V staging roughly halves repeated global K/V reads per token at long KV. It is applied only when head dimensions are multiples of 64, workgroup limits are satisfied, and the shared-memory check passes; otherwise the previous tuning is kept.
 
+### 128-wide head prefill tuning
+
+The same shape-based rule is extended to 128-wide heads during prefill (`n_rows > 8`) on subgroup size 64 systems:
+
+- `d_split = 16`
+- `block_rows = 16`
+- `block_cols = 32`
+- `row_split = 8`
+- shared-memory K/V staging enabled
+- workgroup size = `subgroup_size * 8` (512 threads)
+
+It uses the same alignment, workgroup-limit, and shared-memory checks as the 256-wide configuration and falls back to the previous tuning if any check fails. This covers models with 128-wide GQA heads (for example k2-Horizon 4B and nanbeige4.3 3B) without model-specific code.
+
 ## Validation results
 
 Validated on a Radeon RX Vega 56 on Windows with AMD's proprietary Vulkan driver.
@@ -99,6 +112,17 @@ Qwen3.5 4B Q4_K, `llama-bench -fa on -b 2048 -ub 1024 -r 1 -n 0 -ctk q8_0 -ctv q
 | f16 | FA off reference | 561.37 | 549.60 | 527.57 | 510.93 | 487.82 | 468.85 |
 
 The 256-wide head fix improves long-context Qwen3.5 4B prefill by about 18% at 20K tokens and brings it close to the FA-off reference.
+
+128-wide head A/B, `llama-bench -fa on -ctk f16 -ctv f16 -b 2048 -ub 1024 -r 1 -n 0 -p 2048,4096,8192`:
+
+| Model | Build | pp2048 | pp4096 | pp8192 |
+| --- | --- | ---: | ---: | ---: |
+| k2-Horizon 4B Q4_K_M | `0de2896` (before) | 416.56 | 312.81 | 226.79 |
+| k2-Horizon 4B Q4_K_M | `ba2f625` (after) | 469.53 | 406.04 | 319.72 |
+| nanbeige4.3 3B Q4_K_M | `0de2896` (before) | 243.40 | 191.14 | 128.62 |
+| nanbeige4.3 3B Q4_K_M | `ba2f625` (after) | 277.46 | 235.72 | 184.11 |
+
+The 128-wide fix raises k2-Horizon 4B and nanbeige4.3 3B prefill by roughly 41% to 43% at 8192 tokens. Q8_0 KV at 8192 tokens also improved to 319.06 t/s and 183.61 t/s respectively. Regression checks on the new build stayed within noise: Gemma 4 E2B f16 FA-on pp8192 measured 2259.73 t/s (previously 2273.37), and Qwen3.5 4B q8_0 pp8192/pp16384 measured 518.97/470.46 t/s (previously 518.99/471.98).
 
 Perplexity with FA on matched FA off closely on the 512-token 4-chunk local corpus:
 
@@ -157,7 +181,7 @@ Test generation speed separately, specifying a context depth with `-d` and a pos
 
 ## Scope and maintenance policy
 
-- The fix changes only Windows AMD proprietary Vulkan GCN scalar Flash Attention prefill behavior.
+- The fix changes only Windows AMD proprietary Vulkan GCN scalar Flash Attention prefill behavior for 128, 256, and 512 wide heads.
 - Linux, other GPU vendors, other AMD architectures, non-scalar paths, and other KV cache types keep existing dispatch behavior.
 - The 512-wide configuration uses the 4-row tile with shared-memory K/V staging; do not switch it to the 16-row tile, which exceeds the Vega shared-memory limit and causes a regression.
 - All changes compared with `master` outside of documentation and the Windows build workflow are limited to prefill-performance code in the three Vulkan files listed above. Keep future edits aligned to that minimal-diff rule and preserve upstream behavior everywhere else.
@@ -175,7 +199,7 @@ git switch fix/vulkan-gcn-fa-512-prefill
 git merge upstream/master
 ```
 
-If the `upstream` remote already exists, do not add it again; check with `git remote -v` first. After syncing, review `ggml/src/ggml-vulkan/ggml-vulkan.cpp`, `ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp`, and `ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl`. Confirm that the tuning remains limited to the Windows AMD proprietary GCN scalar Flash Attention path and that the 512-wide and 256-wide head configurations are unchanged.
+If the `upstream` remote already exists, do not add it again; check with `git remote -v` first. After syncing, review `ggml/src/ggml-vulkan/ggml-vulkan.cpp`, `ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp`, and `ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl`. Confirm that the tuning remains limited to the Windows AMD proprietary GCN scalar Flash Attention path and that the 512-wide, 256-wide, and 128-wide head configurations are unchanged.
 
 ## Upstream llama.cpp
 

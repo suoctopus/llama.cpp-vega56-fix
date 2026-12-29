@@ -75,6 +75,19 @@ AMD Windows 驱动会把 `f16vec4` SSBO 读取拆成 4 次 16-bit 加载。shade
 
 更高的 tile 配合共享内存 K/V staging 可将长 KV 下每个 token 重复读取全局 K/V 的量降低约一半。仅当 head 维度为 64 的倍数、workgroup 限制满足且共享内存检查通过时应用；否则保留原有配置。
 
+### 128 宽 head 预填充调优
+
+同一套基于形状的规则也扩展到 subgroup size 为 64 设备的 128 宽 head 预填充（`n_rows > 8`）：
+
+- `d_split = 16`
+- `block_rows = 16`
+- `block_cols = 32`
+- `row_split = 8`
+- 开启共享内存 K/V staging
+- workgroup size = `subgroup_size * 8`（512 线程）
+
+它复用与 256 宽配置相同的对齐、workgroup 上限和共享内存检查，任一检查不通过时回退到原有配置。这样无需模型专用代码即可覆盖 k2-Horizon 4B、nanbeige4.3 3B 等 128 宽 GQA head 的模型。
+
 ## 验证结果
 
 在 Windows 平台的 Radeon RX Vega 56 和 AMD 专有 Vulkan 驱动上验证。
@@ -99,6 +112,17 @@ Qwen3.5 4B Q4_K，`llama-bench -fa on -b 2048 -ub 1024 -r 1 -n 0 -ctk q8_0 -ctv 
 | f16 | FA off 参考 | 561.37 | 549.60 | 527.57 | 510.93 | 487.82 | 468.85 |
 
 256 宽 head 修复使 Qwen3.5 4B 在 20K token 的长上下文预填充提升约 18%，并接近 FA off 参考速度。
+
+128 宽 head A/B，`llama-bench -fa on -ctk f16 -ctv f16 -b 2048 -ub 1024 -r 1 -n 0 -p 2048,4096,8192`：
+
+| 模型 | 构建 | pp2048 | pp4096 | pp8192 |
+| --- | --- | ---: | ---: | ---: |
+| k2-Horizon 4B Q4_K_M | `0de2896`（修复前） | 416.56 | 312.81 | 226.79 |
+| k2-Horizon 4B Q4_K_M | `ba2f625`（修复后） | 469.53 | 406.04 | 319.72 |
+| nanbeige4.3 3B Q4_K_M | `0de2896`（修复前） | 243.40 | 191.14 | 128.62 |
+| nanbeige4.3 3B Q4_K_M | `ba2f625`（修复后） | 277.46 | 235.72 | 184.11 |
+
+128 宽修复使 k2-Horizon 4B 和 nanbeige4.3 3B 在 8192 token 下的预填充提升约 41% 到 43%。8192 token 的 Q8_0 KV 也分别提升到 319.06 t/s 和 183.61 t/s。新构建在旧模型上的回归检查在误差范围内：Gemma 4 E2B f16 FA on pp8192 为 2259.73 t/s（之前 2273.37），Qwen3.5 4B q8_0 pp8192/pp16384 为 518.97/470.46 t/s（之前 518.99/471.98）。
 
 在 512 token、4 分块的本地语料上，开启 FA 的 PPL 与关闭 FA 高度接近：
 
@@ -157,7 +181,7 @@ Workflow 运行在 `windows-2022`，安装 Vulkan SDK 1.4.357.0，并使用以�
 
 ## 适用范围与维护约定
 
-- 修复只改变 Windows AMD 专有 Vulkan GCN scalar Flash Attention 的预填充行为。
+- 修复只改变 Windows AMD 专有 Vulkan GCN scalar Flash Attention 在 128、256、512 宽 head 下的预填充行为。
 - Linux、其他 GPU 厂商、其他 AMD 架构、非 scalar 路径和其他 KV cache 类型保持原有 dispatch 行为。
 - 512 宽 head 使用 4 行 tile 加共享内存 K/V staging；不要改为 16 行 tile，否则会超出 Vega 共享内存上限并导致性能回归。
 - 除文档和 Windows 构建 workflow 外，与 `master` 的所有差异仅限上述三个 Vulkan 文件中的预填充性能代码。后续修改继续遵循最小化差异原则，其他部分与上游保持一致。
@@ -175,7 +199,7 @@ git switch fix/vulkan-gcn-fa-512-prefill
 git merge upstream/master
 ```
 
-如果 `upstream` remote 已存在，不要重复添加；先运行 `git remote -v` 确认。同步后重点检查 `ggml/src/ggml-vulkan/ggml-vulkan.cpp`、`ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp` 和 `ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl`，确认调优仍只作用于 Windows AMD 专有 GCN scalar Flash Attention 路径，且 512 宽和 256 宽 head 配置未被意外改变。
+如果 `upstream` remote 已存在，不要重复添加；先运行 `git remote -v` 确认。同步后重点检查 `ggml/src/ggml-vulkan/ggml-vulkan.cpp`、`ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp` 和 `ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl`，确认调优仍只作用于 Windows AMD 专有 GCN scalar Flash Attention 路径，且 512 宽、256 宽和 128 宽 head 配置未被意外改变。
 
 ## 官方 llama.cpp
 
