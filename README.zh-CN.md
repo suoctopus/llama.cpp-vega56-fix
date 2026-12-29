@@ -15,114 +15,154 @@
 
 ## 本项目是什么
 
-本仓库是从官方 [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) 派生的定向修复，重点解决 Windows 平台 Radeon RX Vega 56 使用 AMD 专有 Vulkan 驱动、开启 Flash Attention 后，长提示预填充异常变慢的问题。它不是新的推理引擎，也不是 llama.cpp 官方仓库；除下文列出的修复外，其余功能继续沿用上游 llama.cpp。
+本仓库是从官方 [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) 派生的定向修复，重点解决 Windows 平台 Radeon RX Vega 56 使用 AMD 专有 Vulkan 驱动、开启 Flash Attention 后，长提示预填充异常变慢或卡住的问题。它不是新的推理引擎，也不是 llama.cpp 官方仓库；除下文列出的修改外，其余功能继续沿用上游 llama.cpp。
 
-默认分支和主要维护分支为 `fix/vulkan-gcn-fa-512-prefill`，后续开发都在该分支内进行。与 `master` 的代码差异刻意保持最小：只有 `ggml/src/ggml-vulkan/ggml-vulkan.cpp`、`ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp` 和 `ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl` 中涉及 Windows Vulkan GCN Flash Attention 预填充性能的部分与上游不同，其余代码均与上游保持一致。除这些代码外，仅构建 workflow 和文档存在差异。
+默认分支和主要维护分支为 `fix/vulkan-gcn-fa-512-prefill`。该分支名是历史遗留：工作最初从 512 宽 head 开始，后来扩展到 256 宽和 128 宽 head。后续开发都在该分支内进行，仓库中只保留这个分支和 `master`。
 
-修复刻意限制在 Windows AMD 专有 Vulkan 驱动的 GCN scalar Flash Attention 路径，避免改变 Linux、其他显卡或其他缓存类型的默认行为。
+本分支遵循**相对 `master` 最小化差异**的原则：所有与预填充性能无关的代码都保持与上游一致。相对 `master` 的代码差异仅限以下三个文件中的 Windows AMD 专有 Vulkan GCN scalar Flash Attention 预填充调优：
 
-## 问题现象
+- `ggml/src/ggml-vulkan/ggml-vulkan.cpp`
+- `ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp`
+- `ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl`
 
-- Windows 下使用 Radeon RX Vega 56 和 AMD 专有 Vulkan 驱动时，开启 `-fa on` 后，提示较长时预填充会明显卡顿，吞吐随上下文增长而异常下降。
-- 同一显卡在 Debian/Linux Vulkan 环境下没有观察到同样现象；关闭 Flash Attention 也可绕过问题。
-- 问题集中在 K/V attention head 较大（维度不小于 256）且 shader 按 F16 处理 K/V 的 Vulkan scalar Flash Attention 路径。Vulkan 先将某些缓存类型反量化为 F16 时也可能走此路径。它不是模型参数溢出或 KV cache 数值溢出。
+除此之外，仅 README 文件、Windows 构建 workflow 和排查记录文档与上游不同。
 
-## 根因与证据
+## 这个修复解决什么问题
 
-现有日志确认瓶颈在 Vulkan scalar Flash Attention 路径，但还不能确定 Windows 与 Linux 的精确差异。Vega 56 报告 `matrix cores: none` 和 `int dot: 0`；FA 使用 scalar kernel，非 FA attention 则使用独立的 tiled matmul 和 softmax kernel。Gemma 4 还会跨层共享 KV，并在这些层前裁掉非输出 token，因此长提示处理可能变成 query 行数很少、KV 很长的 FA dispatch，这与 Qwen3.5 不同。
+### 原始现象
 
-- 目标 Radeon RX Vega 上运行 `llama-bench -p 8192`，FA 开为 389.63 t/s，FA 关为 1689.20 t/s。Vulkan timings 显示，KV 长度增至 8192 时，full-attention 的 `FLASH_ATTN_EXT` 单次调用已达数百毫秒。
-- Pipeline 统计中部分 variant 使用 256 VGPR，并产生 672 到 1920 字节 scratch，与寄存器 spill 的现象一致。
-- 构建 `79fb5c1` 在 16384 token 的 A/B 测得 FA 开 217.65 t/s、FA 关 1707.43 t/s。该构建同时使用 4x32 tile 和自定义 split-K，无法区分单项调度变化的影响。
-- 上游 RDNA2 报告也观察到没有矩阵核心时 scalar FA 会随上下文长度显著变慢。其 4-row 结果可作为测试小 tile 的依据，但不能证明 Vega 56 已被修复。
+Windows 下使用 Radeon RX Vega 56 和 AMD 专有 Vulkan 驱动时，开启 Flash Attention（`-fa on`）后，长提示预填充会严重变慢，甚至卡住。吞吐随提示变长而异常下降，某些长 dispatch 可能触发 Windows GPU 超时或造成界面卡顿。同一台机器在 Linux 下没有该现象，关闭 Flash Attention 也可以绕开。
 
-## 修复内容
+问题集中在 head 维度较大的 Vulkan **scalar** Flash Attention 路径，不是模型参数溢出、KV cache 数值溢出，也不是简单的显存不足。
 
-所有改动均限定在 Windows（`_WIN32`）、AMD 专有 Vulkan 驱动、`AMD_GCN` 架构环境下，不会把 attention 转移到 CPU。
+### 技术原因
 
-### Windows GCN scalar FA 调度
+Vega 56 在 Vulkan 中报告 `matrix cores: none` 和 `int dot: 0`。因为没有矩阵核心和整数点积，Vulkan 无法走 cooperative-matrix Flash Attention 路径，只能走 scalar shader（`FA_SCALAR`）。相比之下，关闭 FA 时走独立的 tiled matmul 和 softmax kernel。
 
-- Windows AMD 专有 GCN 下限制 scalar FA tile 行数：head 维度超过 128 时最多 8 行，超过 256 时最多 4 行，以减轻寄存器 spill。
-- 对 head 维度大于 128 且 KV 长度至少为 4096 的 scalar FA，提高 `split_k`，使每个 workgroup 最多扫描约 2048 个 KV 条目。split-K scratch 按 16 MiB 阶梯向上取整，避免跨 KV 阈值时反复重建 buffer。
-- 保留原有 mask-block skip 的 shape 条件；在 GCN 上 256 宽 head 仍不启用该优化。
+Windows GCN 上 scalar shader 存在以下问题：
 
-### AMD Windows F16 K/V 加载兼容
+1. **重复读取全局 K/V。** 一个 workgroup 处理一个 query 行 tile，但如果没有共享内存 staging，每组行都会重新从全局内存读取相同的 K/V 块。在长 KV 下，这会成为主要内存流量。
+2. **tile 尺寸不适合。** 大 head 维度（256 或 512）使用原有配置时速度很慢，并可能出现寄存器 spill。Pipeline 统计显示部分 variant 使用 256 VGPR 和非零 scratch，与寄存器 spill 现象一致。
+3. **workgroup 工作时间过长。** 对 head 维度大于 128 且 KV 长度至少 4096 的情况，单个 workgroup 可能串行扫描很长的 KV 区间，导致 GPU 负载不均和单次 dispatch 时间过长。
+4. **AMD Windows 的 F16 向量加载问题。** AMD Windows 专有驱动会把一次 `f16vec4` SSBO 读取拆成 4 次 16-bit 加载，使 F16 K/V 加载效率降低。
+5. **共享内存上限。** Vega 只有 32 KiB 计算共享内存。适合 256 宽 head 的 16 行共享内存 staging 配置放不进 512 宽 head 的共享内存预算；曾误将 512 宽 head 切换到 16 行配置导致 Gemma 性能回归，因此 512 宽 head 必须保留 4 行配置。
 
-AMD Windows 驱动会把 `f16vec4` SSBO 读取拆成 4 次 16-bit 加载。shader 现在以 `uvec2` 读取 F16 K/V，并通过 `fa_load_k4()`、`fa_load_v4()` 使用 `unpackFloat2x16`/`unpackHalf2x16` 解包。新增的 `FA_FLAG_AMD_WINDOWS_F16_U2` pipeline flag（bit 8192）仅在 Windows AMD GCN、256 或 512 宽 head 的 scalar F16 attention 上启用。
+不同模型架构会以不同方式放大这些问题：
 
-### 512 宽 head 预填充调优
+- Gemma 4 E2B 包含 512 宽和 256 宽 head，跨层共享 KV，并在共享层前裁掉非输出 token，因此长提示下可能出现 query 行很少、KV 很长的 FA dispatch。
+- Qwen3.5 4B 的完整 attention 层使用 256 宽 head。
+- k2-Horizon 4B 和 nanbeige4.3 3B 使用 128 宽 GQA head，query head 很多，而且所有层都是完整 attention。nanbeige 还有 `num_loops=2`，22 个物理层会展开为 KV cache 和图计算中的 44 个逻辑 attention 层。
+- Spark 和 ternary-Bonsai 使用 256 宽 head，可以受益于 256 宽规则。
+- 对完整 attention 模型，长上下文预填充仍会随上下文增长而变慢，因为 attention 计算量按上下文长度平方增长；本修复要解决的是 kernel 效率问题，而不是消除数学上的 `O(N^2)` 成本。
 
-在 subgroup size 为 64 的设备上，512 宽 head 预填充（`n_rows > 8`）使用：
+## 解决方案总览
 
-- `d_split = 16`
-- `block_rows = 4`
-- `block_cols = 16`
-- 开启共享内存 K/V staging
-- workgroup size = `subgroup_size * 4`（256 线程）
+本修复采用**基于形状和能力的规则，而不是按模型名硬编码**。代码中没有任何模型架构名称判断：根据 head 维度、subgroup size、共享内存预算和 workgroup 上限选择 scalar 预填充配置；任一检查不通过时回退到原有配置。
 
-仅当 head 维度为 64 的倍数且共享内存检查通过时应用；否则保留原有配置。512 宽 head 路径必须保留 4 行 staging 配置，因为 16 行 tile 会超出 Vega 设备的共享内存上限。
+所有改动均限定在 Windows（`_WIN32`）、AMD 专有 Vulkan 驱动和 `AMD_GCN` 架构范围内。Linux、其他 GPU 厂商、其他 AMD 架构（RDNA）、非 scalar 路径和非 F16 cache 类型都保持原有行为；attention 仍在 Vulkan GPU 上执行，不会回退到 CPU。
 
-### 256 宽 head 预填充调优
+### 1. Windows GCN scalar FA 行数上限
 
-在 subgroup size 为 64 的设备上，256 宽 head 预填充（`n_rows > 8`）使用：
+针对 Windows AMD 专有 GCN scalar FA：
 
-- `d_split = 16`
-- `block_rows = 16`
-- `block_cols = 32`
-- `row_split = 8`
-- 开启共享内存 K/V staging
-- workgroup size = `subgroup_size * 8`（512 线程）
+- head 维度大于 256：tile 行数上限为 4。
+- head 维度大于 128：tile 行数上限为 8。
+- 更小的 head 维度：保持原有行数。
 
-更高的 tile 配合共享内存 K/V staging 可将长 KV 下每个 token 重复读取全局 K/V 的量降低约一半。仅当 head 维度为 64 的倍数、workgroup 限制满足且共享内存检查通过时应用；否则保留原有配置。
+这样可以限制寄存器压力，避免最慢的大行数 variant。
 
-### 128 宽 head 预填充调优
+### 2. 基于形状的预填充 tile 与共享内存 staging
 
-同一套基于形状的规则也扩展到 subgroup size 为 64 设备的 128 宽 head 预填充（`n_rows > 8`）：
+在 subgroup size 为 64 的设备上，预填充阶段（`n_rows > 8`）使用：
 
-- `d_split = 16`
-- `block_rows = 16`
-- `block_cols = 32`
-- `row_split = 8`
-- 开启共享内存 K/V staging
-- workgroup size = `subgroup_size * 8`（512 线程）
+| Head 宽度 | tile 配置 | workgroup | 检查条件 |
+| --- | --- | --- | --- |
+| 128 到 256 | `d_split=16`、`block_rows=16`、`block_cols=32`、`row_split=8`、开启共享内存 K/V staging | `subgroup_size * 8`（512 线程） | head 维度为 64 的倍数、workgroup 上限、共享内存检查 |
+| 大于 256（512 宽） | `d_split=16`、`block_rows=4`、`block_cols=16`、`row_split=4`（保持不变）、开启共享内存 K/V staging | `subgroup_size * 4`（256 线程） | head 维度为 64 的倍数、共享内存检查 |
 
-它复用与 256 宽配置相同的对齐、workgroup 上限和共享内存检查，任一检查不通过时回退到原有配置。这样无需模型专用代码即可覆盖 k2-Horizon 4B、nanbeige4.3 3B 等 128 宽 GQA head 的模型。
+128 宽和 256 宽共用同一套 16 行 / 8 subgroup / 32 列 / staging 配置，这正是 k2-Horizon 4B 和 nanbeige4.3 3B 可以通过通用扩展获得提升，而不需要写模型专用代码的原因。
+
+带 staging 的 16 行 tile 可以减少跨行组重复读取全局 K/V。对 512 宽 head，16 行 tile 超出 Vega 的 32 KiB 共享内存上限，因此刻意保留 4 行配置。不要将 512 宽路径改成 16 行，否则会导致性能回归。
+
+如果某项配置未通过检查，代码会恢复原有调优参数，从而在意外形状和驱动上保持安全。
+
+### 3. 限制 split-K 并与分档分配 scratch
+
+针对 Windows AMD 专有 GCN scalar FA 中 head 维度大于 128 且 KV 长度至少 4096 的情况：
+
+- 提高 `split_k`，使每个 workgroup 最多扫描约 2048 个 KV 条目。
+- 当 buffer 大小在设备限制内时，将 split-K scratch 按 16 MiB 阶梯向上取整，避免跨 KV 阈值时反复重建 buffer。
+
+这样既限制了长时间运行的 GPU 工作，也去掉了分配和同步造成的卡顿，不改变 attention 的数学逻辑。
+
+### 4. AMD Windows F16 `uvec2` K/V 加载兼容
+
+针对 Windows AMD GCN 上 head 维度恰好为 256 或 512 的 scalar F16 attention：
+
+- `ggml-vulkan.cpp` 为 `amd_windows_scalar_f16` 增加 pipeline flag `FA_FLAG_AMD_WINDOWS_F16_U2`（bit 8192）。
+- `flash_attn_base.glsl` 暴露 `AMD_WINDOWS_F16_U2`。
+- `flash_attn.comp` 增加 K/V buffer 的 `uvec2` 视图（`KU2`、`VU2`），在 `fa_load_k4()` 和 `fa_load_v4()` 中通过 `unpackFloat2x16`/`unpackHalf2x16` 解包，替代直接读取 `f16vec4`。
+
+128 宽路径不使用这个 U2 variant；它的提升来自 16 行 staging tile 和 split-K 调度。
+
+### 5. 刻意保持不变的部分
+
+- mask-block skip 保持上游的 shape 条件；在 GCN 上 head 不大于 256 时仍不启用。
+- 不增加按模型名分支、不回退 CPU、不改变 Linux/其他 GPU dispatch，也不在默认构建中加入调试日志。
+- 相对 `master` 的最终代码差异只有上述三个 Vulkan 文件中的预填充性能逻辑。
 
 ## 验证结果
 
-在 Windows 平台的 Radeon RX Vega 56 和 AMD 专有 Vulkan 驱动上验证。
+所有验证都在目标 Windows Radeon RX Vega 56 和 AMD 专有 Vulkan 驱动上完成。快速 A/B 使用 `-r 1`，几个百分点以内的差异属于噪声。`llama-bench` 使用 `-ngl 99`，预填充测试使用 `-n 0`。
 
-Gemma 4 E2B Q4_K，`llama-bench -fa on -b 2048 -ub 1024 -r 1 -n 0 -p 2048,4096,8192`：
+### Gemma 4 E2B（512 宽和 256 宽 head）
+
+模型：`gemma-4-E2B-it-UD-Q4_K_XL.gguf`。命令：`llama-bench -fa on -b 2048 -ub 1024 -r 1 -n 0 -p 2048,4096,8192`。
 
 | KV cache | 构建 | pp2048 | pp4096 | pp8192 |
 | --- | --- | ---: | ---: | ---: |
 | f16 | `311a3ae`（修复前） | 1947.18 | 1513.35 | 1041.47 |
-| f16 | `e8f1937`（修复后） | 2698.02 | 2589.57 | 2270.83 |
+| f16 | `e8f1937`（512/256 调优后） | 2698.02 | 2589.57 | 2270.83 |
 | q8_0 | `311a3ae`（修复前） | 1963.91 | 1505.83 | 1044.22 |
-| q8_0 | `e8f1937`（修复后） | 2677.46 | 2563.16 | 2274.09 |
+| q8_0 | `e8f1937`（512/256 调优后） | 2677.46 | 2563.16 | 2274.09 |
 
-较早的运行中，关闭 FA 的 f16 预填充在 8192 token 测得 2377.66 t/s。开启 FA 的长上下文预填充现在接近 FA off 参考速度，不再随上下文增长而大幅下降。
+在 `0de2896` 上用相同 f16 FA on 设置复测为 `2677.13 / 2567.83 / 2273.37 t/s`；FA off 为 `2571.69 / 2538.89 / 2381.49 t/s`。8192 时 FA on 比 FA off 慢约 4.5%，属于正常差距，相比之前的修复没有回归。更早的 FA off 8192 参考值为 `2377.66 t/s`。
 
-Qwen3.5 4B Q4_K，`llama-bench -fa on -b 2048 -ub 1024 -r 1 -n 0 -ctk q8_0 -ctv q8_0`，256 宽 head 调优前后对比以及关闭 FA 的 f16 参考：
+### Qwen3.5 4B（256 宽 head）
+
+模型：`qwen3.5-4B-UD-Q4_K_XL.gguf`。命令：`llama-bench -fa on -b 2048 -ub 1024 -r 1 -n 0 -ctk q8_0 -ctv q8_0`。
 
 | KV cache | 构建 | pp2048 | pp4096 | pp8192 | pp12288 | pp16384 | pp20272 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| q8_0 | `ac3ea34`（修复前） | 557.03 | 525.70 | 479.83 | 440.52 | 407.50 | 380.27 |
-| q8_0 | `e8f1937`（修复后） | 569.75 | 549.66 | 518.99 | 495.29 | 471.98 | 449.73 |
+| q8_0 | `ac3ea34`（256 调优前） | 557.03 | 525.70 | 479.83 | 440.52 | 407.50 | 380.27 |
+| q8_0 | `e8f1937`（256 调优后） | 569.75 | 549.66 | 518.99 | 495.29 | 471.98 | 449.73 |
 | f16 | FA off 参考 | 561.37 | 549.60 | 527.57 | 510.93 | 487.82 | 468.85 |
 
-256 宽 head 修复使 Qwen3.5 4B 在 20K token 的长上下文预填充提升约 18%，并接近 FA off 参考速度。
+Qwen3.5 4B 在 20K token 的长上下文预填充提升约 18%，并接近 FA off 参考速度。在 `ba2f625` 上复测 pp8192/pp16384 为 `518.97 / 470.46 t/s`，与之前结果一致。
 
-128 宽 head A/B，`llama-bench -fa on -ctk f16 -ctv f16 -b 2048 -ub 1024 -r 1 -n 0 -p 2048,4096,8192`：
+### 128 宽 head A/B（k2-Horizon 和 nanbeige）
+
+模型：`k2-Horizon-4B-Q4_K_M.gguf` 和 `nanbeige4.3-3B-Q4_K_M.gguf`。命令：`llama-bench -fa on -ctk f16 -ctv f16 -b 2048 -ub 1024 -r 1 -n 0 -p 2048,4096,8192`。
 
 | 模型 | 构建 | pp2048 | pp4096 | pp8192 |
 | --- | --- | ---: | ---: | ---: |
-| k2-Horizon 4B Q4_K_M | `0de2896`（修复前） | 416.56 | 312.81 | 226.79 |
-| k2-Horizon 4B Q4_K_M | `ba2f625`（修复后） | 469.53 | 406.04 | 319.72 |
-| nanbeige4.3 3B Q4_K_M | `0de2896`（修复前） | 243.40 | 191.14 | 128.62 |
-| nanbeige4.3 3B Q4_K_M | `ba2f625`（修复后） | 277.46 | 235.72 | 184.11 |
+| k2-Horizon 4B Q4_K_M | `0de2896`（128 调优前） | 416.56 | 312.81 | 226.79 |
+| k2-Horizon 4B Q4_K_M | `ba2f625`（128 调优后） | 469.53 | 406.04 | 319.72 |
+| nanbeige4.3 3B Q4_K_M | `0de2896`（128 调优前） | 243.40 | 191.14 | 128.62 |
+| nanbeige4.3 3B Q4_K_M | `ba2f625`（128 调优后） | 277.46 | 235.72 | 184.11 |
 
-128 宽修复使 k2-Horizon 4B 和 nanbeige4.3 3B 在 8192 token 下的预填充提升约 41% 到 43%。8192 token 的 Q8_0 KV 也分别提升到 319.06 t/s 和 183.61 t/s。新构建在旧模型上的回归检查在误差范围内：Gemma 4 E2B f16 FA on pp8192 为 2259.73 t/s（之前 2273.37），Qwen3.5 4B q8_0 pp8192/pp16384 为 518.97/470.46 t/s（之前 518.99/471.98）。
+128 宽修复使 8192 token 预填充分别提升约 41% 和 43%。在 `ba2f625` 上的进一步测试：
+
+- k2-Horizon 4B：q8_0 pp8192 为 `319.06 t/s`；f16 pp16384 为 `220.85 t/s`。
+- nanbeige4.3 3B：q8_0 pp8192 为 `183.61 t/s`；f16 pp16384 为 `125.31 t/s`。
+- pp8192 FA off：k2 `348.70 t/s`，nanbeige `202.48 t/s`；此时 FA on 与 FA off 差距约 8-9%。
+
+### 其他模型回归检查
+
+- Gemma 4 E2B f16 FA-on pp8192 在 `ba2f625` 上为 `2259.73 t/s`（之前 `2273.37`）。
+- Qwen3.5 4B q8_0 pp8192/pp16384 在 `ba2f625` 上为 `518.97 / 470.46 t/s`（之前 `518.99 / 471.98`）。
+
+### 质量 / 困惑度（PPL）
 
 在 512 token、4 分块的本地语料上，开启 FA 的 PPL 与关闭 FA 高度接近：
 
@@ -131,15 +171,55 @@ Qwen3.5 4B Q4_K，`llama-bench -fa on -b 2048 -ub 1024 -r 1 -n 0 -ctk q8_0 -ctv 
 | Gemma 4 E2B | 74.2610 | 74.4031 |
 | Qwen3.5 4B | 6.2984 | 6.2821 |
 
-详细排查记录和复现说明见 [Windows Vulkan prefill slowdown on Vega 56](docs/development/vulkan-vega56-prefill.md)。
+### 完整 attention 模型的长上下文行为
+
+k2-Horizon 和 nanbeige 的累计预填充吞吐仍会随提示增长而下降：
+
+- k2-Horizon 4B：2K/4K/8K/16K 分别为 `469.53 -> 406.04 -> 319.72 -> 220.85 t/s`。
+- nanbeige4.3 3B：2K/4K/8K/16K 分别为 `277.46 -> 235.72 -> 184.11 -> 125.31 t/s`。
+
+这是正常现象，不是修复引入的回归。两个模型所有逻辑层都是完整 attention，且 query head 很多（nanbeige 有 44 个逻辑层和 48 个 query head；k2-Horizon 有 36 层和 32 个 query head），attention 计算量按上下文长度平方增长。作为对比，Qwen3.5 4B 是混合模型，只有少量完整 attention 层，所以长上下文曲线平缓得多。`llama-server` 日志中的 `prompt processing` 是累计平均吞吐（`n_tokens / total_time`）；将 nanbeige 日志中每 2048-token 分块换算成增量速度约为 `548, 237, 184, 150, 127, 109, 95, 85, 77 t/s`。8K 时 FA on 已接近 FA off，因此剩余掉速主要由模型本身的 attention 计算量决定。
+
+## 已知限制与排查
+
+### 长提示关闭 Flash Attention 时的显存问题
+
+使用 `-fa off` 时，非 FA Vulkan 图需要物化较大的 KQ/softmax 中间张量，大小随 `n_kv * n_ubatch * n_query_heads` 增长。在 8 GB Vega 56 上运行 nanbeige4.3 3B（44 个逻辑层、48 个 query head）这类模型时，默认 `llama-server` 的 fit 可能在分配 KV cache 或 compute buffer 时耗尽显存。已复现的默认设置失败日志：
+
+```text
+ggml_vulkan: Device memory allocation of size 2063597568 failed.
+ggml_vulkan: vk::Device::allocateMemory: ErrorOutOfDeviceMemory
+```
+
+同一模型加 `-fa off -c 4096` 可以正常启动。如果确实要关闭 Flash Attention，请减小上下文长度（`-c`）和/或 batch 大小（`-b`、`-ub`）。在目标 GPU 上保持 `-fa on` 通常更快，且 attention workspace 小得多。之前的 server 日志中 960 MiB KV 分配失败也属于同类问题：前面的分配已经占掉剩余显存，KV buffer 只是最后失败的分配。
+
+### 512 宽 head 的共享内存限制
+
+512 宽 head 必须保持 4 行 staging 配置。16 行 staging tile 会超出 Vega 共享内存上限，并导致 Gemma 严重回归。修改调优代码时，必须保持 512 宽分支与 128/256 宽分支分离，并保留共享内存和 workgroup 检查。
+
+### 大于 256 宽 head 与非 F16 cache
+
+U2 F16 加载兼容只适用于 head 维度恰好为 256 或 512 的 scalar F16 K/V。其他 head 维度和 cache 类型继续使用原有 shader 路径或有效的回退配置，不属于本次调优目标。
+
+### 平台范围
+
+本分支只改变 Windows AMD 专有 Vulkan GCN 行为。Linux Vulkan、RDNA GPU、NVIDIA、Intel 和其他后端刻意保持上游行为。README 中的数字来自目标 Windows Vega 56 系统，不应直接推广到其他硬件或驱动。
+
+### 快速理解基准数据
+
+- `pp4096`/`pp8192` 测的是提示预填充吞吐，不是生成速度。
+- `llama-bench` 的 `-ngl` 接受数字（例如 `-ngl 99`），不接受 `-ngl all`。
+- `-n 0` 关闭生成，只测预填充。
+- `llama-server` 打印的是累计 prompt-processing 吞吐，不是每个分块的瞬时速度。
+- 最终调优决策建议使用 `-r 3` 或更多；上表为快速 A/B 对比使用 `-r 1`。
 
 ## Windows Vulkan 构建
 
-### GitHub Actions workflow
+### GitHub Actions 构建 workflow
 
-`.github/workflows/build-win.yml` 在手动 `workflow_dispatch` 时默认构建 `fix/vulkan-gcn-fa-512-prefill` 分支。`ref` 输入默认值为 `fix/vulkan-gcn-fa-512-prefill`；仅在明确需要测试其他 ref 时才传入其他分支、tag 或 commit。
+`.github/workflows/build-win.yml` 在手动 `workflow_dispatch` 时默认构建 `fix/vulkan-gcn-fa-512-prefill`。`ref` 输入默认值为 `fix/vulkan-gcn-fa-512-prefill`；只有明确需要测试其他 ref 时才传入其他分支、tag 或 commit。
 
-Workflow 运行在 `windows-2022`，安装 Vulkan SDK 1.4.357.0，并使用以下参数配置通用 x64 Vulkan Release 构建：
+Workflow 运行在 `windows-2022`，安装 Vulkan SDK `1.4.357.0`，并配置通用 x64 Vulkan Release 构建：
 
 ```text
 -DGGML_VULKAN=ON
@@ -154,43 +234,52 @@ Workflow 运行在 `windows-2022`，安装 Vulkan SDK 1.4.357.0，并使用以�
 -DLLAMA_BUILD_SERVER=ON
 ```
 
-构建完成后打包为 `llama-win-vulkan-fa-fix-<sha>.zip`，上传可执行文件和 DLL 作为 workflow artifact，并创建 tag 为 `vulkan-fix-<sha>-run<run>-attempt<attempt>` 的 GitHub prerelease。
+构建完成后打包为 `llama-win-vulkan-fa-fix-<sha>.zip`，上传可执行文件、DLL 和压缩包作为 workflow artifact，并创建 tag 为 `vulkan-fix-<sha>-run<run>-attempt<attempt>` 的 GitHub prerelease。产物面向 Windows x64 和支持 Vulkan 的 GPU；修复只会在目标 Windows AMD GCN 驱动上生效。
 
 ### 本地构建
 
-请按 [构建文档](docs/build.md) 配置 Vulkan 后端，并在目标 Windows Vega 56 机器上编译和测试。
+请按 [构建文档](docs/build.md) 配置 Vulkan 后端，并在目标 Windows Vega 56 机器上编译和测试。若要在本地复现 GitHub Actions 的构建，直接使用上面的 CMake 参数即可。
 
-## 基准测试
+## 基准测试命令
 
-下面的 `-ngl 99` 表示请求 offload 到 GPU 的层数上限；`llama-bench` 的 `-ngl` 接受数字或数字范围，不接受 `all`。
+在包含 `llama-bench.exe` 的目录下运行，模型路径按本机情况调整。
 
-比较 F16 与 Q8 KV 的长提示预填充：
-
-```powershell
-.\llama-bench.exe -m "D:\models\model.gguf" -ngl 99 -fa on -ctk f16 -ctv f16 -b 2048 -ub 512 -p 4096,8192,16384 -n 0 -r 3 -v *> .\bench-f16.log
-.\llama-bench.exe -m "D:\models\model.gguf" -ngl 99 -fa on -ctk q8_0 -ctv q8_0 -b 2048 -ub 512 -p 4096,8192,16384 -n 0 -r 3 -v *> .\bench-q8.log
-```
-
-比较 Flash Attention 开关时保持模型、KV 类型和 batch 设置相同：
+比较 F16 与 Q8_0 KV 的长提示预填充：
 
 ```powershell
-.\llama-bench.exe -m "D:\models\model.gguf" -ngl 99 -fa on,off -ctk f16 -ctv f16 -b 2048 -ub 512 -p 4096,8192,16384 -n 0 -r 3 -v *> .\bench-fa.log
+.\llama-bench.exe -m "D:\models\model.gguf" -ngl 99 -fa on -ctk f16 -ctv f16 -b 2048 -ub 1024 -p 2048,4096,8192 -n 0 -r 1
+.\llama-bench.exe -m "D:\models\model.gguf" -ngl 99 -fa on -ctk q8_0 -ctv q8_0 -b 2048 -ub 1024 -p 2048,4096,8192 -n 0 -r 1
 ```
 
-生成速度测试应另测，并指定 `-d` 上下文深度和正数 `-n` 生成长度；否则短生成长度不能代表长上下文 decode。例如用 `-d 4096 -n 128` 测量 4K 上下文后的生成速度。测试时同时记录 GPU 核心/HBM 频率、功耗、温度和专用显存峰值。不要只根据理论 FLOPS 或任务管理器中的单一利用率百分比判断 shader 是否已充分利用硬件。
+在保持其他设置相同的前提下比较 Flash Attention 开关：
 
-## 适用范围与维护约定
+```powershell
+.\llama-bench.exe -m "D:\models\model.gguf" -ngl 99 -fa on,off -ctk f16 -ctv f16 -b 2048 -ub 1024 -p 2048,4096,8192,16384 -n 0 -r 1
+```
 
-- 修复只改变 Windows AMD 专有 Vulkan GCN scalar Flash Attention 在 128、256、512 宽 head 下的预填充行为。
-- Linux、其他 GPU 厂商、其他 AMD 架构、非 scalar 路径和其他 KV cache 类型保持原有 dispatch 行为。
-- 512 宽 head 使用 4 行 tile 加共享内存 K/V staging；不要改为 16 行 tile，否则会超出 Vega 共享内存上限并导致性能回归。
-- 除文档和 Windows 构建 workflow 外，与 `master` 的所有差异仅限上述三个 Vulkan 文件中的预填充性能代码。后续修改继续遵循最小化差异原则，其他部分与上游保持一致。
+生成速度要单独测试，并指定上下文深度（`-d`）和正数生成长度（`-n`）；短生成长度不能代表长上下文 decode：
+
+```powershell
+.\llama-bench.exe -m "D:\models\model.gguf" -ngl 99 -fa on -ctk f16 -ctv f16 -d 4096 -n 128 -r 1
+```
+
+测试时同时记录 GPU 核心/HBM 频率、功耗、温度和专用显存峰值。不要只根据理论 FLOPS 或任务管理器中的单一利用率百分比判断 shader 是否已充分利用硬件。
+
+## 仓库结构与维护约定
+
+- 主要工作分支：`fix/vulkan-gcn-fa-512-prefill`（默认分支）。
+- 参考分支：`master`（与上游对齐的基准，保留在本仓库中）。
+- 仓库中只保留这两个分支：本分支和 `master`。
+- 相对 `master` 的代码修改仅限 [本项目是什么](#本项目是什么) 中列出的三个文件中的 Windows Vulkan GCN scalar FA 预填充逻辑。
+- 文档和 Windows 构建 workflow 允许存在差异，但必须准确描述实际修复和 workflow 默认行为，不能引入代码行为变化。
+- 不要把 512 宽的 4 行 staging 配置改成 16 行；共享内存检查是有原因的。
+- 不要在默认分支恢复临时环境变量开关、仅调试用日志或与预填充无关的格式化改动。代码注释保持简洁，无关上游代码保持不动。
 
 ## 与官方 llama.cpp 同步
 
-Windows Vulkan 构建 workflow 会 checkout 本仓库，默认构建 `fix/vulkan-gcn-fa-512-prefill`，不会直接构建上游 `master`。上游 `master` 仅作为更新来源：将其合并到本分支，解决 Vulkan 相关冲突后，再从本分支构建并在 Windows Vega 56 上回归测试。
+Windows 构建 workflow 会 checkout 本仓库并默认构建 `fix/vulkan-gcn-fa-512-prefill`，不会直接构建上游 `master`。上游 `master` 仅作为更新来源：将其合并到本分支，解决 Vulkan 相关冲突后，再从本分支构建并在 Windows Vega 56 上回归测试。
 
-本仓库保留上游的完整代码历史。首次添加上游 remote 后，可按以下方式同步：
+本仓库保留上游代码历史。首次添加上游 remote 后，可按以下方式同步：
 
 ```sh
 git remote add upstream https://github.com/ggml-org/llama.cpp.git
@@ -199,7 +288,12 @@ git switch fix/vulkan-gcn-fa-512-prefill
 git merge upstream/master
 ```
 
-如果 `upstream` remote 已存在，不要重复添加；先运行 `git remote -v` 确认。同步后重点检查 `ggml/src/ggml-vulkan/ggml-vulkan.cpp`、`ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp` 和 `ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl`，确认调优仍只作用于 Windows AMD 专有 GCN scalar Flash Attention 路径，且 512 宽、256 宽和 128 宽 head 配置未被意外改变。
+如果 `upstream` 已存在，不要重复添加，先用 `git remote -v` 确认。同步后重点检查 `ggml/src/ggml-vulkan/ggml-vulkan.cpp`、`ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp` 和 `ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl`，并确认：
+
+- 调优仍只作用于 Windows AMD 专有 GCN scalar FA；
+- 512 宽的 4 行 staging 路径未改变；
+- 128/256 宽的 16 行 staging 路径及其共享内存/workgroup 检查完整；
+- 没有引入调试输出或与预填充无关的修改。
 
 ## 官方 llama.cpp
 
