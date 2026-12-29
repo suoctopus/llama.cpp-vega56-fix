@@ -1,0 +1,101 @@
+name: build-llama-vulkan-win
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Repository ref to build (default: prism)"
+        required: false
+        default: "prism"
+
+jobs:
+  build-windows-vulkan:
+    runs-on: windows-2022
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || 'prism' }}
+          fetch-depth: 1
+
+      - name: Show commit and verify patch
+        shell: pwsh
+        run: |
+          git log -1 --oneline
+          Select-String -Path "ggml/src/ggml-vulkan/ggml-vulkan.cpp" -Pattern "AMD_GCN" | Select-Object -First 5
+
+      - name: Install Vulkan SDK
+        shell: pwsh
+        env:
+          VULKAN_VERSION: 1.4.357.0
+        run: |
+          curl.exe -o "$env:RUNNER_TEMP\VulkanSDK-Installer.exe" -L "https://sdk.lunarg.com/sdk/download/${env:VULKAN_VERSION}/windows/vulkansdk-windows-X64-${env:VULKAN_VERSION}.exe"
+          & "$env:RUNNER_TEMP\VulkanSDK-Installer.exe" --accept-licenses --default-answer --confirm-command install
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=C:\VulkanSDK\${env:VULKAN_VERSION}"
+          Add-Content $env:GITHUB_PATH "C:\VulkanSDK\${env:VULKAN_VERSION}\bin"
+
+      - name: Configure (Vulkan, Release, Universal)
+        shell: pwsh
+        run: |
+          cmake -B build -G "Visual Studio 17 2022" -A x64 `
+            -DGGML_VULKAN=ON `
+            -DGGML_NATIVE=OFF `
+            -DGGML_BACKEND_DL=ON `
+            -DGGML_CPU_ALL_VARIANTS=ON `
+            -DLLAMA_BUILD_BORINGSSL=ON `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DLLAMA_BUILD_EXAMPLES=OFF `
+            -DLLAMA_BUILD_TESTS=OFF `
+            -DLLAMA_BUILD_TOOLS=ON `
+            -DLLAMA_BUILD_SERVER=ON
+
+      - name: Build all targets
+        shell: pwsh
+        run: |
+          cmake --build build --config Release --parallel 4
+          Get-ChildItem build\bin\Release
+
+      - name: Package release
+        id: package
+        shell: pwsh
+        run: |
+          $sourceSha = (git rev-parse --short=12 HEAD).Trim()
+          $sourceCommit = (git rev-parse HEAD).Trim()
+          $tag = "vulkan-fix-$sourceSha-run${env:GITHUB_RUN_NUMBER}-attempt${env:GITHUB_RUN_ATTEMPT}"
+          $archive = "llama-win-vulkan-fa-fix-$sourceSha.zip"
+          Compress-Archive -Path "build/bin/Release/*" -DestinationPath $archive -CompressionLevel Optimal
+          "source_sha=$sourceSha" >> $env:GITHUB_OUTPUT
+          "source_commit=$sourceCommit" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "archive=$archive" >> $env:GITHUB_OUTPUT
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-win-vulkan-fa-fix
+          path: |
+            build/bin/Release/*.exe
+            build/bin/Release/*.dll
+            ${{ steps.package.outputs.archive }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Create GitHub prerelease
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.package.outputs.tag }}
+          RELEASE_ARCHIVE: ${{ steps.package.outputs.archive }}
+          SOURCE_SHA: ${{ steps.package.outputs.source_sha }}
+          SOURCE_COMMIT: ${{ steps.package.outputs.source_commit }}
+        run: |
+          $title = "Vulkan Vega 56 fix $env:SOURCE_SHA (run $env:GITHUB_RUN_NUMBER)"
+          $notes = "Built from $env:GITHUB_REPOSITORY commit $env:SOURCE_COMMIT. Workflow run: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+          gh release create $env:RELEASE_TAG $env:RELEASE_ARCHIVE `
+            --repo $env:GITHUB_REPOSITORY `
+            --target $env:SOURCE_COMMIT `
+            --title $title `
+            --notes $notes `
+            --prerelease

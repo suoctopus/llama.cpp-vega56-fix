@@ -1425,6 +1425,66 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
         result.block_rows = std::min(result.block_rows, 8u);
     }
 
+#ifdef _WIN32
+    if (device->driver_id == vk::DriverId::eAmdProprietary && device->architecture == AMD_GCN) {
+        const uint32_t max_rows = (hsk > 256 || hsv > 256) ? 4u : ((hsk > 128 || hsv > 128) ? 8u : result.block_rows);
+        result.block_rows       = std::min(result.block_rows, max_rows);
+
+        if ((hsk > 256 || hsv > 256) && n_rows > 8 && result.subgroup_size == 64 && result.row_split == 4) {
+            // Prefill on GCN with 512-wide heads: a 16-way D split with K/V staged in shared memory
+            // and 16-column tiles avoids repeated global K/V reads across row groups.
+            const vk_fa_tuning_params base = result;
+            result.d_split = 16;
+            result.block_rows = 4;
+            result.block_cols = 16;
+            result.shmem_staging = 1;
+            result.workgroup_size = result.subgroup_size * 4;
+
+            const bool valid = (hsk % 64 == 0) && (hsv % 64 == 0) &&
+                               ggml_vk_flash_attn_scalar_shmem_support(device, result, hsk, hsv, f32acc, k_type, v_type);
+            if (!valid) {
+                result = base;
+            }
+        } else if ((hsk >= 256 || hsv >= 256) && n_rows > 8 && result.subgroup_size == 64 && result.row_split == 4) {
+            // Prefill on GCN with 256-wide heads: 16-row tiles across 8 subgroups, a 16-way D split,
+            // 32-column KV blocks and shared-memory K/V staging cut repeated global K/V reads.
+            const vk_fa_tuning_params base = result;
+            result.d_split = 16;
+            result.block_rows = 16;
+            result.block_cols = 32;
+            result.row_split = 8;
+            result.shmem_staging = 1;
+            result.workgroup_size = result.subgroup_size * 8;
+
+            const bool valid = (hsk % 64 == 0) && (hsv % 64 == 0) &&
+                               result.workgroup_size <= device->properties.limits.maxComputeWorkGroupInvocations &&
+                               result.workgroup_size <= device->properties.limits.maxComputeWorkGroupSize[0] &&
+                               ggml_vk_flash_attn_scalar_shmem_support(device, result, hsk, hsv, f32acc, k_type, v_type);
+            if (!valid) {
+                result = base;
+            }
+        } else if ((hsk >= 128 || hsv >= 128) && n_rows > 8 && result.subgroup_size == 64 && result.row_split == 4) {
+            // Prefill on GCN with 128-wide heads: the same 16-row staged tile as 256-wide heads
+            // cuts repeated global K/V reads while staying inside the 32 KiB shared memory limit.
+            const vk_fa_tuning_params base = result;
+            result.d_split = 16;
+            result.block_rows = 16;
+            result.block_cols = 32;
+            result.row_split = 8;
+            result.shmem_staging = 1;
+            result.workgroup_size = result.subgroup_size * 8;
+
+            const bool valid = (hsk % 64 == 0) && (hsv % 64 == 0) &&
+                               result.workgroup_size <= device->properties.limits.maxComputeWorkGroupInvocations &&
+                               result.workgroup_size <= device->properties.limits.maxComputeWorkGroupSize[0] &&
+                               ggml_vk_flash_attn_scalar_shmem_support(device, result, hsk, hsv, f32acc, k_type, v_type);
+            if (!valid) {
+                result = base;
+            }
+        }
+    }
+#endif
+
     // On AMD RDNA, for small head sizes and big batch size the shader uses few registers, so too many subgroups get scheduled
     // at once and end up thrashing the cache. Fix this by setting a large (unused) shmem buffer that reduces occupancy.
     // This targets an occupancy of 4 subgroups per SIMD.
@@ -1632,12 +1692,21 @@ static constexpr uint32_t FA_FLAG_BIAS_STAGE = 256;
 static constexpr uint32_t FA_FLAG_KV_INTERLEAVE = 1024;
 // cm1 and cm2: native fp8 QK and PV MMA, K/V read straight from the e4m3 cache
 static constexpr uint32_t FA_FLAG_FP8 = 4096;
+static constexpr uint32_t FA_FLAG_AMD_WINDOWS_F16_U2 = 8192;
 
 vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool aligned, bool f32acc,
                                                   bool use_mask, bool use_mask_opt, bool use_logit_softcap, bool use_sparse, bool use_kv_rows, ggml_type k_type, ggml_type v_type,
                                                   uint32_t bias_bins, uint32_t gqa_tok, bool use_fp8) {
     const bool old_amd_windows = device->vendor_id == VK_VENDOR_ID_AMD && device->driver_id == vk::DriverId::eAmdProprietary &&
                                  (device->architecture == AMD_GCN || device->architecture == AMD_RDNA1 || device->architecture == AMD_RDNA2);
+#ifdef _WIN32
+    const bool amd_windows_gcn = device->driver_id == vk::DriverId::eAmdProprietary && device->architecture == AMD_GCN;
+#else
+    const bool amd_windows_gcn = false;
+#endif
+    const bool amd_windows_scalar_f16 = amd_windows_gcn && params.path == FA_SCALAR &&
+                                        ((hsk == 256 && hsv == 256) || (hsk == 512 && hsv == 512)) &&
+                                        k_type == GGML_TYPE_F16 && v_type == GGML_TYPE_F16;
 
     uint32_t flags = (use_mask_opt      ? 1 : 0) |
                      (use_mask          ? 2 : 0) |
@@ -1649,7 +1718,8 @@ vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_
                      (params.flip_direct ? 128 : 0) |
                      (params.flip_no_prefetch ? 2048 : 0) |
                      (use_kv_rows       ? 512 : 0) |
-                     (use_fp8           ? FA_FLAG_FP8 : 0);
+                     (use_fp8           ? FA_FLAG_FP8 : 0) |
+                     (amd_windows_scalar_f16 ? FA_FLAG_AMD_WINDOWS_F16_U2 : 0);
 
     const uint32_t subgroup_size = params.disable_subgroups ? 0 : params.subgroup_size;
 
@@ -11943,6 +12013,17 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         }
     }
 
+    bool amd_gcn_split_k_limit = false;
+#ifdef _WIN32
+    amd_gcn_split_k_limit = !use_sparse && tuning_params.path == FA_SCALAR &&
+                            ctx->device->driver_id == vk::DriverId::eAmdProprietary &&
+                            ctx->device->architecture == AMD_GCN && (HSK > 128 || HSV > 128) && KV >= 4096;
+    if (amd_gcn_split_k_limit) {
+        // Bound each workgroup's serial KV scan to reduce long-running GPU work on Windows GCN.
+        split_k = std::max(split_k, CEIL_DIV(KV, 2048u));
+    }
+#endif
+
     if (!use_sparse && split_k > 1) {
         // Try to evenly split KV into split_k chunks, but it needs to be a multiple
         // of "align", so recompute split_k based on that.
@@ -11970,9 +12051,17 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // and the per-row m and L values (ne1 rows). We store all the matrices first, followed by the rows.
     // For matrices, the order is (inner to outer) [HSV, ne1, k, ne2, ne3].
     // For L/M, the order is (inner to outer) [ne1, k, ne2, ne3].
-    const uint64_t split_k_size = split_k > 1 ? (HSV * ne1 * sizeof(float) + ne1 * sizeof(float) * 2) * split_k * ne2 * ne3 : 0;
+    uint64_t split_k_size = split_k > 1 ? (HSV * ne1 * sizeof(float) + ne1 * sizeof(float) * 2) * split_k * ne2 * ne3 : 0;
     if (split_k_size > ctx->device->properties.limits.maxStorageBufferRange) {
         GGML_ABORT("Requested preallocation size is too large");
+    }
+    if (amd_gcn_split_k_limit && split_k_size > 0) {
+        // Grow the split-K scratch in 16 MiB steps to avoid rebuilding and synchronizing it at every KV threshold.
+        constexpr uint64_t step = 16 * 1024 * 1024;
+        const uint64_t     rounded_size = CEIL_DIV(split_k_size, step) * step;
+        if (rounded_size <= ctx->device->properties.limits.maxStorageBufferRange) {
+            split_k_size = rounded_size;
+        }
     }
     if (ctx->prealloc_size_split_k < split_k_size) {
         ctx->prealloc_size_split_k = split_k_size;
