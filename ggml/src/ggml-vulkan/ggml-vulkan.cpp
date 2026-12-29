@@ -1437,9 +1437,24 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
         const uint32_t max_rows = (hsk > 256 || hsv > 256) ? 4u : ((hsk > 128 || hsv > 128) ? 8u : result.block_rows);
         result.block_rows       = std::min(result.block_rows, max_rows);
 
-        // Prefill on GCN with 256+-wide heads: 16-row tiles across 8 subgroups, a 16-way D split,
-        // 32-column KV blocks and shared-memory K/V staging cut repeated global K/V reads.
-        if ((hsk >= 256 || hsv >= 256) && n_rows > 8 && result.subgroup_size == 64 && result.row_split == 4) {
+        if ((hsk > 256 || hsv > 256) && n_rows > 8 && result.subgroup_size == 64 && result.row_split == 4) {
+            // Prefill on GCN with 512-wide heads: a 16-way D split with K/V staged in shared memory
+            // and 16-column tiles avoids repeated global K/V reads across row groups.
+            const vk_fa_tuning_params base = result;
+            result.d_split = 16;
+            result.block_rows = 4;
+            result.block_cols = 16;
+            result.shmem_staging = 1;
+            result.workgroup_size = result.subgroup_size * 4;
+
+            const bool valid = (hsk % 64 == 0) && (hsv % 64 == 0) &&
+                               ggml_vk_flash_attn_scalar_shmem_support(device, result, hsk, hsv, f32acc, k_type, v_type);
+            if (!valid) {
+                result = base;
+            }
+        } else if ((hsk >= 256 || hsv >= 256) && n_rows > 8 && result.subgroup_size == 64 && result.row_split == 4) {
+            // Prefill on GCN with 256-wide heads: 16-row tiles across 8 subgroups, a 16-way D split,
+            // 32-column KV blocks and shared-memory K/V staging cut repeated global K/V reads.
             const vk_fa_tuning_params base = result;
             result.d_split = 16;
             result.block_rows = 16;
