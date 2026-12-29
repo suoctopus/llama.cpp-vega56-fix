@@ -34,13 +34,13 @@
 - 构建 `79fb5c1` 在 16384 token 的 A/B 测得 FA 开 217.65 t/s、FA 关 1707.43 t/s。该构建同时使用 4x32 tile 和自定义 split-K，无法区分单项调度变化的影响。
 - 上游 RDNA2 报告也观察到没有矩阵核心时 scalar FA 会随上下文长度显著变慢。其 4-row 结果可作为测试小 tile 的依据，但不能证明 Vega 56 已被修复。
 
-当前候选保留 Vulkan FA，不会把 attention 转移到 CPU。Windows AMD proprietary GCN 的 scalar FA 在 head 维度超过 128 时最多使用 8 行，超过 256 时最多使用 4 行；更大的 head 使用 8 行仍会发生寄存器 spill。候选移除了 Windows 专用的 16 列 tile 和 Q-register cache；此前两项调度改动未单独验证，而且可能增加寄存器压力。Windows GCN 的 F16 向量加载 workaround 保留。该候选尚未在目标 Windows 设备上测试。
+当前候选保留 Vulkan FA，不会把 attention 转移到 CPU。Windows AMD proprietary GCN 的 scalar FA 在 head 维度超过 128 时最多使用 8 行，超过 256 时最多使用 4 行；更大的 head 使用 8 行仍会发生寄存器 spill。KV 长度达到 8192 且 head 维度大于 128 时，也会使用现有 split-K reduction，将每个 workgroup 扫描的 KV 长度限制在约 4096。该改动针对长时间运行的 workgroup；尚未在目标 Windows 设备上单独验证 split-K 的性能。候选移除了 Windows 专用的 16 列 tile 和 Q-register cache，同时保留 Windows GCN 的 F16 向量加载 workaround。
 
 详细记录见 [Windows Vulkan prefill slowdown on Vega 56](docs/development/vulkan-vega56-prefill.md)。
 
 ## 修复候选与适用范围
 
-候选改动只调整 Windows AMD proprietary GCN 且 head 维度大于 128 时的 scalar Vulkan FA tile 行数。它不会禁用 FA，也不会把 attention 转移到 CPU。mask-block skip 仍使用现有 shape 条件，因为 Gemma 4 的共享层裁剪后可能没有足够多的 mask 行来启用此优化；其他架构和驱动的 dispatch 行为不变。
+候选改动只调整 Windows AMD proprietary GCN 且 head 维度大于 128 时的 scalar Vulkan FA tile 行数和 split-K。split-K 限制只作用于 KV 长度至少为 8192 的情况。它不会禁用 FA，也不会把 attention 转移到 CPU。mask-block skip 仍使用现有 shape 条件，因为 Gemma 4 的共享层裁剪后可能没有足够多的 mask 行来启用此优化；其他架构和驱动的 dispatch 行为不变。
 
 ## 当前验证状态
 

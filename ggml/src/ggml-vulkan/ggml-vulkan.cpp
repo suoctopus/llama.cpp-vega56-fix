@@ -11927,6 +11927,14 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         }
     }
 
+#ifdef _WIN32
+    if (!use_sparse && tuning_params.path == FA_SCALAR && ctx->device->driver_id == vk::DriverId::eAmdProprietary &&
+        ctx->device->architecture == AMD_GCN && (HSK > 128 || HSV > 128) && KV >= 8192) {
+        // Bound each workgroup's serial KV scan to reduce long-running GPU work on Windows GCN.
+        split_k = std::max(split_k, CEIL_DIV(KV, 4096u));
+    }
+#endif
+
     if (!use_sparse && split_k > 1) {
         // Try to evenly split KV into split_k chunks, but it needs to be a multiple
         // of "align", so recompute split_k based on that.
