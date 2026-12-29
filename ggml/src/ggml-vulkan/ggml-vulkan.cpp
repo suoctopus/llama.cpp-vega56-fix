@@ -1436,6 +1436,23 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
     if (device->driver_id == vk::DriverId::eAmdProprietary && device->architecture == AMD_GCN) {
         const uint32_t max_rows = (hsk > 256 || hsv > 256) ? 4u : ((hsk > 128 || hsv > 128) ? 8u : result.block_rows);
         result.block_rows       = std::min(result.block_rows, max_rows);
+
+        // Prefill on GCN with 512-wide heads: a 16-way D split with K/V staged in shared memory
+        // and 16-column tiles avoids repeated global K/V reads across row groups.
+        if ((hsk > 256 || hsv > 256) && n_rows > 8 && result.subgroup_size == 64 && result.row_split == 4) {
+            const vk_fa_tuning_params base = result;
+            result.d_split = 16;
+            result.block_rows = 4;
+            result.block_cols = 16;
+            result.shmem_staging = 1;
+            result.workgroup_size = result.subgroup_size * 4;
+
+            const bool valid = (hsk % 64 == 0) && (hsv % 64 == 0) &&
+                               ggml_vk_flash_attn_scalar_shmem_support(device, result, hsk, hsv, f32acc, k_type, v_type);
+            if (!valid) {
+                result = base;
+            }
+        }
     }
 #endif
 
@@ -1663,7 +1680,8 @@ vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_
 #else
     const bool amd_windows_gcn = false;
 #endif
-    const bool amd_windows_scalar_f16 = amd_windows_gcn && params.path == FA_SCALAR && hsk == 256 && hsv == 256 &&
+    const bool amd_windows_scalar_f16 = amd_windows_gcn && params.path == FA_SCALAR &&
+                                        ((hsk == 256 && hsv == 256) || (hsk == 512 && hsv == 512)) &&
                                         k_type == GGML_TYPE_F16 && v_type == GGML_TYPE_F16;
 
     uint32_t flags = (use_mask_opt ? 1 : 0) | (use_mask ? 2 : 0) | (use_logit_softcap ? 4 : 0) |
