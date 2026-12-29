@@ -15,14 +15,16 @@
 
 ## About this fork
 
-This repository is a focused fix branch derived from the official [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp). It targets severe long-prompt prefill slowdowns on Windows with a Radeon RX Vega 56, AMD's proprietary Vulkan driver, and Flash Attention enabled. It is not a new inference engine or the official llama.cpp repository. Other than the fix described below, it retains upstream llama.cpp functionality.
+This repository is a focused fix derived from the official [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp). It targets severe long-prompt prefill slowdowns on Windows with a Radeon RX Vega 56, AMD's proprietary Vulkan driver, and Flash Attention enabled. It is not a new inference engine or the official llama.cpp repository; apart from the fix described below, it continues to use upstream llama.cpp.
 
-The primary maintenance branch is `fix/vulkan-gcn-sparse-prefill`. The fix is deliberately limited to a specific Windows Vulkan GCN Flash Attention path to avoid changing defaults on Linux, other GPUs, or other KV cache types.
+The default and maintenance branch is `fix/vulkan-gcn-fa-512-prefill`. All ongoing development happens on this branch. The code difference against `master` is intentionally kept minimal: only the Windows Vulkan GCN Flash Attention prefill changes in `ggml/src/ggml-vulkan/ggml-vulkan.cpp`, `ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp`, and `ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl` differ from upstream. Build workflow and documentation files are the only other differences.
+
+The fix is deliberately limited to the Windows AMD proprietary Vulkan GCN scalar Flash Attention path so Linux, other GPUs, and other cache types keep their existing default behavior.
 
 ## Symptoms
 
-- On Windows with a Radeon RX Vega 56 and AMD's proprietary Vulkan driver, enabling `-fa on` can cause severe prefill stalls on long prompts, with throughput dropping abnormally as the context grows.
-- The same behavior has not been observed with Vulkan on Debian/Linux. Disabling Flash Attention also avoids the issue.
+- On Windows with a Radeon RX Vega 56 and AMD's proprietary Vulkan driver, enabling `-fa on` causes severe prefill stalls on long prompts, with throughput dropping abnormally as the context grows.
+- The same behavior is not observed with Vulkan on Debian/Linux. Disabling Flash Attention also avoids the issue.
 - The affected path is the Vulkan scalar Flash Attention shader for large K/V attention heads (256 dimensions or larger) when the shader processes K/V as F16. This can include cache types that Vulkan first dequantizes to F16. It is not model parameter overflow or KV cache value overflow.
 
 ## Root cause and evidence
@@ -34,31 +36,109 @@ The available logs identify the Vulkan scalar Flash Attention path as the bottle
 - The 16384-token A/B on build `79fb5c1` measured 217.65 t/s with FA on and 1707.43 t/s with FA off. That build combined a 4x32 tile with custom split-K, so it did not isolate either scheduling change.
 - An upstream report on RDNA2 also measured scalar FA slowing sharply with context length when matrix cores were unavailable. Its 4-row result is useful evidence for testing smaller tiles, but it does not prove a Vega 56 fix.
 
-The current candidate keeps Vulkan FA enabled and caps scalar FA tiles on Windows with AMD's proprietary GCN driver: 8 rows when either head dimension exceeds 128, and 4 rows above 256. For large heads and KV lengths of at least 4096, it also uses the existing split-K reduction path to limit each workgroup's KV scan to about 2048 entries and grows split-K scratch in 16 MiB steps to avoid repeated buffer rebuilding. These changes target register spill, long-running workgroups, and allocation stutter without moving attention to the CPU. The candidate removes the Windows-only 16-column tile and Q-register cache, while retaining the Windows GCN F16 vector-load workaround. The smaller split-K cap is experimental and has not yet been benchmarked on the target Windows system.
+## Fix summary
 
-See [Windows Vulkan prefill slowdown on Vega 56](docs/development/vulkan-vega56-prefill.md) for the detailed record.
+All changes are gated to Windows (`_WIN32`) with AMD's proprietary Vulkan driver and `AMD_GCN` architecture. No fallback to CPU is involved.
 
-## Fix candidate and scope
+### Windows GCN scalar FA scheduling
 
-The candidate changes scalar Vulkan FA tile sizing and split-K selection for Windows with AMD's proprietary GCN driver and head dimensions above 128. The split-K cap applies only at KV lengths of at least 4096. It does not disable FA or move attention to the CPU. Mask-block skip remains governed by the existing shape checks, since Gemma 4's pruned shared-layer path may have too few mask rows to use it. Other architectures and drivers keep their existing dispatch behavior.
+- Cap scalar FA tile rows on Windows AMD proprietary GCN: 8 rows when either head dimension exceeds 128, and 4 rows above 256, to reduce register spill.
+- For scalar FA with head dimensions above 128 and KV length of at least 4096, raise `split_k` so each workgroup scans at most about 2048 KV entries. The split-K scratch buffer is rounded up in 16 MiB steps so it is not rebuilt at every KV threshold.
+- Keep the existing mask-block skip shape checks; on GCN it stays disabled for 256-wide heads.
 
-## Validation status
+### AMD Windows F16 K/V load workaround
 
-The Windows diagnostics below were collected before the current candidate, using a Radeon RX Vega, the AMD proprietary Vulkan driver, and Gemma 4 E2B Q4_K. With diagnostic logging enabled, `llama-bench -p 8192` reported 389.63 t/s with FA on and 1689.20 t/s with FA off. The output showed 256 VGPRs and non-zero scratch for some FA pipelines. Diagnostic logging affects timings, so these numbers establish the direction and scale of the regression, not production throughput.
+The AMD Windows driver splits `f16vec4` SSBO reads into four 16-bit loads. The shader now reads F16 K/V as `uvec2` and unpacks with `unpackFloat2x16`/`unpackHalf2x16` through `fa_load_k4()` and `fa_load_v4()`. The new `FA_FLAG_AMD_WINDOWS_F16_U2` pipeline flag (bit 8192) enables this path only for scalar F16 attention on Windows AMD GCN with 256 or 512 wide heads.
 
-The current candidate has not yet been tested on the target Windows driver. The backend now prints the Vulkan driver version to make the Windows/Linux comparison precise. Earlier user logs from build `70c6731` measured Qwen3.5-4B with FA on:
+### 512-wide head prefill tuning
 
-| Prompt length | F16 KV | Q8_0 KV |
-|---:|---:|---:|
-| 4,096 | 510.29 t/s | 507.45 t/s |
-| 8,192 | 481.98 t/s | 483.40 t/s |
-| 16,384 | 434.98 t/s | 435.94 t/s |
+For 512-wide heads during prefill (`n_rows > 8`) on subgroup size 64 systems, the fix uses:
 
-These results confirm that the build can complete prefill for this model and these prompt lengths. They are not a strict old-versus-new A/B comparison and do not measure generation speed, peak GPU memory, or shader hardware counters. Q8 KV reduced the KV allocation in the logs by about 47%, but these prefill tests showed no repeatable throughput improvement. Q8 should therefore be viewed first as a memory-saving option, not as a speed guarantee.
+- `d_split = 16`
+- `block_rows = 4`
+- `block_cols = 16`
+- shared-memory K/V staging enabled
+- workgroup size = `subgroup_size * 4` (256 threads)
 
-## Windows Vulkan build and benchmarks
+The tuning is applied only when head dimensions are multiples of 64 and the shared-memory check passes; otherwise the previous tuning is kept. The 512-wide path deliberately keeps the 4-row staging configuration because the 16-row tile exceeds the Vega shared-memory budget.
 
-Follow the [build guide](docs/build.md) to configure the Vulkan backend, then build and test on the target Windows Vega 56 system. Here, `-ngl 99` requests an upper limit of 99 layers to offload to the GPU; `llama-bench` accepts a number or range for `-ngl`, not `all`.
+### 256-wide head prefill tuning
+
+For 256-wide heads during prefill (`n_rows > 8`) on subgroup size 64 systems, the fix uses:
+
+- `d_split = 16`
+- `block_rows = 16`
+- `block_cols = 32`
+- `row_split = 8`
+- shared-memory K/V staging enabled
+- workgroup size = `subgroup_size * 8` (512 threads)
+
+The taller tile with shared-memory K/V staging roughly halves repeated global K/V reads per token at long KV. It is applied only when head dimensions are multiples of 64, workgroup limits are satisfied, and the shared-memory check passes; otherwise the previous tuning is kept.
+
+## Validation results
+
+Validated on a Radeon RX Vega 56 on Windows with AMD's proprietary Vulkan driver.
+
+Gemma 4 E2B Q4_K, `llama-bench -fa on -b 2048 -ub 1024 -r 1 -n 0 -p 2048,4096,8192`:
+
+| KV cache | Build | pp2048 | pp4096 | pp8192 |
+| --- | --- | ---: | ---: | ---: |
+| f16 | `311a3ae` (before) | 1947.18 | 1513.35 | 1041.47 |
+| f16 | `e8f1937` (after) | 2698.02 | 2589.57 | 2270.83 |
+| q8_0 | `311a3ae` (before) | 1963.91 | 1505.83 | 1044.22 |
+| q8_0 | `e8f1937` (after) | 2677.46 | 2563.16 | 2274.09 |
+
+FA-disabled f16 prefill measured 2377.66 t/s at 8192 tokens in an earlier run. Long-context prefill with FA on now stays close to the FA-off reference instead of collapsing as KV grows.
+
+Qwen3.5 4B Q4_K, `llama-bench -fa on -b 2048 -ub 1024 -r 1 -n 0 -ctk q8_0 -ctv q8_0`, before and after the 256-wide tuning, with an FA-disabled f16 reference:
+
+| KV cache | Build | pp2048 | pp4096 | pp8192 | pp12288 | pp16384 | pp20272 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| q8_0 | `ac3ea34` (before) | 557.03 | 525.70 | 479.83 | 440.52 | 407.50 | 380.27 |
+| q8_0 | `e8f1937` (after) | 569.75 | 549.66 | 518.99 | 495.29 | 471.98 | 449.73 |
+| f16 | FA off reference | 561.37 | 549.60 | 527.57 | 510.93 | 487.82 | 468.85 |
+
+The 256-wide head fix improves long-context Qwen3.5 4B prefill by about 18% at 20K tokens and brings it close to the FA-off reference.
+
+Perplexity with FA on matched FA off closely on the 512-token 4-chunk local corpus:
+
+| Model | FA on | FA off |
+| --- | ---: | ---: |
+| Gemma 4 E2B | 74.2610 | 74.4031 |
+| Qwen3.5 4B | 6.2984 | 6.2821 |
+
+See [Windows Vulkan prefill slowdown on Vega 56](docs/development/vulkan-vega56-prefill.md) for the detailed investigation and reproduction notes.
+
+## Windows Vulkan build
+
+### GitHub Actions workflow
+
+The `.github/workflows/build-win.yml` workflow builds the default branch `fix/vulkan-gcn-fa-512-prefill` when triggered manually with `workflow_dispatch`. The `ref` input defaults to `fix/vulkan-gcn-fa-512-prefill`; pass another branch, tag, or commit only when explicitly testing a different ref.
+
+The workflow runs on `windows-2022`, installs Vulkan SDK 1.4.357.0, and configures a universal x64 Vulkan Release build:
+
+```text
+-DGGML_VULKAN=ON
+-DGGML_NATIVE=OFF
+-DGGML_BACKEND_DL=ON
+-DGGML_CPU_ALL_VARIANTS=ON
+-DLLAMA_BUILD_BORINGSSL=ON
+-DCMAKE_BUILD_TYPE=Release
+-DLLAMA_BUILD_EXAMPLES=OFF
+-DLLAMA_BUILD_TESTS=OFF
+-DLLAMA_BUILD_TOOLS=ON
+-DLLAMA_BUILD_SERVER=ON
+```
+
+It packages `llama-win-vulkan-fa-fix-<sha>.zip`, uploads the executables and DLLs as workflow artifacts, and creates a GitHub prerelease tagged `vulkan-fix-<sha>-run<run>-attempt<attempt>`.
+
+### Local build
+
+Follow the [build guide](docs/build.md) to configure the Vulkan backend, then build and test on the target Windows Vega 56 system.
+
+## Benchmarks
+
+Here, `-ngl 99` requests an upper limit of 99 layers to offload to the GPU; `llama-bench` accepts a number or range for `-ngl`, not `all`.
 
 Compare long-prompt prefill with F16 and Q8 KV:
 
@@ -75,20 +155,27 @@ When comparing Flash Attention on and off, keep the model, KV types, and batch s
 
 Test generation speed separately, specifying a context depth with `-d` and a positive generation length with `-n`; a short generation length does not represent decode at long context. For example, use `-d 4096 -n 128` to measure generation speed after a 4K context. Also record GPU core/HBM clocks, power, temperature, and peak dedicated memory. Do not judge whether a shader fully uses the hardware based only on theoretical FLOPS or a single utilization percentage in Task Manager.
 
+## Scope and maintenance policy
+
+- The fix changes only Windows AMD proprietary Vulkan GCN scalar Flash Attention prefill behavior.
+- Linux, other GPU vendors, other AMD architectures, non-scalar paths, and other KV cache types keep existing dispatch behavior.
+- The 512-wide configuration uses the 4-row tile with shared-memory K/V staging; do not switch it to the 16-row tile, which exceeds the Vega shared-memory limit and causes a regression.
+- All changes compared with `master` outside of documentation and the Windows build workflow are limited to prefill-performance code in the three Vulkan files listed above. Keep future edits aligned to that minimal-diff rule and preserve upstream behavior everywhere else.
+
 ## Syncing with upstream llama.cpp
 
-The Windows Vulkan build workflow checks out this repository and defaults to `fix/vulkan-gcn-sparse-prefill`; it does not build upstream `master` directly. Treat upstream `master` only as an update source: merge it into the fix branch, resolve Vulkan-related conflicts, then build and regression-test the fix branch on Windows Vega 56.
+The Windows Vulkan build workflow checks out this repository and defaults to `fix/vulkan-gcn-fa-512-prefill`; it does not build upstream `master` directly. Treat upstream `master` only as an update source: merge it into this branch, resolve Vulkan-related conflicts, then build and regression-test the branch on Windows Vega 56.
 
 This repository retains the full upstream code history. After adding the upstream remote for the first time, sync with:
 
 ```sh
 git remote add upstream https://github.com/ggml-org/llama.cpp.git
 git fetch upstream
-git switch fix/vulkan-gcn-sparse-prefill
+git switch fix/vulkan-gcn-fa-512-prefill
 git merge upstream/master
 ```
 
-If the `upstream` remote already exists, do not add it again; check with `git remote -v` first. After syncing, review `ggml/src/ggml-vulkan/ggml-vulkan.cpp`, `ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp`, and `ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl`. Confirm that the row cap remains limited to the Windows AMD proprietary GCN scalar Flash Attention path with large head dimensions.
+If the `upstream` remote already exists, do not add it again; check with `git remote -v` first. After syncing, review `ggml/src/ggml-vulkan/ggml-vulkan.cpp`, `ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp`, and `ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl`. Confirm that the tuning remains limited to the Windows AMD proprietary GCN scalar Flash Attention path and that the 512-wide and 256-wide head configurations are unchanged.
 
 ## Upstream llama.cpp
 
@@ -131,7 +218,7 @@ llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
         </td>
         <td align="center">
             <img width="1392" height="958" alt="Llama Chat, the built-in chat app, against `llama serve` running Qwen 3.6" src="https://github.com/user-attachments/assets/b402f972-2e32-4def-8771-8d849f08cf2e" />
-            <i>Llama Chat, the built-in chat app, against <b>llama serve</b></i>
+            <i>Llama Chat, the built-in chat app, against <b>llama serve</b> running Qwen 3.6</i>
         </td>
     </tr>
 <table>

@@ -1702,10 +1702,17 @@ vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_
                                         ((hsk == 256 && hsv == 256) || (hsk == 512 && hsv == 512)) &&
                                         k_type == GGML_TYPE_F16 && v_type == GGML_TYPE_F16;
 
-    uint32_t flags = (use_mask_opt ? 1 : 0) | (use_mask ? 2 : 0) | (use_logit_softcap ? 4 : 0) |
-                     (old_amd_windows ? 8 : 0) | (use_sparse ? 16 : 0) | (params.q_in_regs ? 32 : 0) |
-                     (params.flip ? 64 : 0) | (params.flip_direct ? 128 : 0) | (params.flip_no_prefetch ? 2048 : 0) |
-                     (use_kv_rows ? 512 : 0) | (use_fp8 ? FA_FLAG_FP8 : 0) |
+    uint32_t flags = (use_mask_opt      ? 1 : 0) |
+                     (use_mask          ? 2 : 0) |
+                     (use_logit_softcap ? 4 : 0) |
+                     (old_amd_windows   ? 8 : 0) |
+                     (use_sparse        ? 16 : 0) |
+                     (params.q_in_regs  ? 32 : 0) |
+                     (params.flip       ? 64 : 0) |
+                     (params.flip_direct ? 128 : 0) |
+                     (params.flip_no_prefetch ? 2048 : 0) |
+                     (use_kv_rows       ? 512 : 0) |
+                     (use_fp8           ? FA_FLAG_FP8 : 0) |
                      (amd_windows_scalar_f16 ? FA_FLAG_AMD_WINDOWS_F16_U2 : 0);
 
     const uint32_t subgroup_size = params.disable_subgroups ? 0 : params.subgroup_size;
@@ -6998,8 +7005,8 @@ static void ggml_vk_print_gpu_info(size_t idx) {
                      vk12_features.storageBuffer8BitAccess;
 
     std::string device_name = props2.properties.deviceName.data();
-    GGML_LOG_DEBUG("ggml_vulkan: %zu = %s (%s, driver version: %u) | uma: %d | rebar: %d | fp16: %s | bf16: %d | fp8: %d | fp4: %d | warp size: %zu | shared memory: %d | int dot: %d | matrix cores: %s\n",
-              idx, device_name.c_str(), driver_props.driverName.data(), props2.properties.driverVersion, uma, rebar, fp16_str, bf16, fp8, fp4, subgroup_size,
+    GGML_LOG_DEBUG("ggml_vulkan: %zu = %s (%s) | uma: %d | rebar: %d | fp16: %s | bf16: %d | fp8: %d | fp4: %d | warp size: %zu | shared memory: %d | int dot: %d | matrix cores: %s\n",
+              idx, device_name.c_str(), driver_props.driverName.data(), uma, rebar, fp16_str, bf16, fp8, fp4, subgroup_size,
               props2.properties.limits.maxComputeSharedMemorySize, integer_dot_product, matrix_cores.c_str());
 
     if (props2.properties.deviceType == vk::PhysicalDeviceType::eCpu) {
@@ -11816,10 +11823,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // Only use mask opt when the mask is fairly large. This hasn't been tuned extensively.
     // K/V row lists often end in padding that the mask hides, so use it for them even with few rows per list.
     // With GQA every tile reads the mask opt bits of row block 0, so that block has to hold all query rows.
-    bool use_mask_opt = mask && !use_sparse && (nem1 >= 32 || use_kv_rows) &&
-                        (gqa_ratio == 1 || neq1 <= tuning_params.block_rows) && nem0 * nem1 > 32768 &&
-                        nem0 >= tuning_params.block_cols * 16 &&
-                        (ctx->device->architecture != AMD_GCN || HSK > 256 || HSV > 256);
+    bool use_mask_opt = mask && !use_sparse && (nem1 >= 32 || use_kv_rows) && (gqa_ratio == 1 || neq1 <= tuning_params.block_rows)
+                        && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16
+                        && (ctx->device->architecture != vk_device_architecture::AMD_GCN || HSK > 256 || HSV > 256);
     vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc,
                                                                    mask != nullptr, use_mask_opt, logit_softcap != 0, use_sparse, use_kv_rows, k_type_eff, v_type_eff,
                                                                    bias_bins, gqa_tok, fp8.mode != FA_FP8_NONE);
@@ -11997,21 +12003,11 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         }
     }
 
-    VK_LOG_DEBUG("ggml_vk_flash_attn: path=" << (tuning_params.path == FA_SCALAR   ? "scalar" :
-                                                 tuning_params.path == FA_COOPMAT1 ? "coopmat1" :
-                                                                                     "coopmat2")
-                                             << ", HSK=" << HSK << ", HSV=" << HSV << ", query_rows=" << neq1
-                                             << ", mask_rows=" << nem1 << ", N=" << N << ", gqa_ratio=" << gqa_ratio
-                                             << ", KV=" << KV << ", tile=" << Br << "x" << Bc << ", row_split="
-                                             << tuning_params.row_split << ", d_split=" << tuning_params.d_split
-                                             << ", mask_opt=" << use_mask_opt << ", split_k=" << split_k);
-
     // Reserve space for split_k temporaries. For each split x batch, we need to store the O matrix (D x ne1)
     // and the per-row m and L values (ne1 rows). We store all the matrices first, followed by the rows.
     // For matrices, the order is (inner to outer) [HSV, ne1, k, ne2, ne3].
     // For L/M, the order is (inner to outer) [ne1, k, ne2, ne3].
-    uint64_t split_k_size =
-        split_k > 1 ? (HSV * ne1 * sizeof(float) + ne1 * sizeof(float) * 2) * split_k * ne2 * ne3 : 0;
+    uint64_t split_k_size = split_k > 1 ? (HSV * ne1 * sizeof(float) + ne1 * sizeof(float) * 2) * split_k * ne2 * ne3 : 0;
     if (split_k_size > ctx->device->properties.limits.maxStorageBufferRange) {
         GGML_ABORT("Requested preallocation size is too large");
     }
@@ -12022,9 +12018,6 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         if (rounded_size <= ctx->device->properties.limits.maxStorageBufferRange) {
             split_k_size = rounded_size;
         }
-    }
-    if (split_k_size > ctx->device->properties.limits.maxStorageBufferRange) {
-        GGML_ABORT("Requested preallocation size is too large");
     }
     if (ctx->prealloc_size_split_k < split_k_size) {
         ctx->prealloc_size_split_k = split_k_size;

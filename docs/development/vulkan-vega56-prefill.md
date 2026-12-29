@@ -14,9 +14,9 @@ Gemma 4 shares KV across layers and prunes non-output tokens before the shared l
 
 For 512-wide heads, the fix extends the AMD Windows F16 u2 K/V load path (previously 256-only) and sets the GCN prefill tuning (`n_rows > 8`) to `d_split=16`, `block_rows=4`, `block_cols=16`, shared-memory K/V staging and 256 threads when the shader shared-memory check passes. For 256-wide heads (Qwen3.5 4B full-attention layers and Gemma 4 E2B sliding-window layers), prefill uses `d_split=16`, `block_rows=16`, `block_cols=32`, `row_split=8`, shared-memory K/V staging and 512 threads when the shared-memory and workgroup-limit checks pass. The taller tile with staging halves repeated global K/V reads per token at long KV; 512-wide heads keep the 4-row tile because the 16-row tile exceeds Vega's shared-memory budget. A GQA prefill head-fold experiment was benchmarked and dropped: it reduced K/V reads but lost parallelism on Vega 56 and was slower at every measured prompt length.
 
-Mask-block skip has additional shape constraints and may remain off for the pruned shared-layer workload. The exact Windows-versus-Linux driver/compiler difference is still unproven; the backend logs driver version and actual FA dispatch dimensions to support diagnosis.
+Mask-block skip has additional shape constraints and may remain off for the pruned shared-layer workload. The exact Windows-versus-Linux driver/compiler difference is still unproven.
 
-## Scope of the candidate
+## Scope of the fix
 
 The fix keeps `GGML_OP_FLASH_ATTN_EXT` on Vulkan and changes the Windows F16 vector-load workaround and scalar tile sizing for Windows with AMD's proprietary GCN driver and large head dimensions. It does not fall back to CPU. GCN 512-wide heads use the 4-row staging tuning and 256-wide heads use the 16-row / 8-subgroup staging tuning only when shared memory and workgroup limits fit; otherwise the previous tuning is kept. Other architectures and drivers keep their existing behavior. Temporary environment overrides and debug switches from the experiments were removed.
 
