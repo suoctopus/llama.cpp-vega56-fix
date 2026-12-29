@@ -34,13 +34,13 @@ The available logs identify the Vulkan scalar Flash Attention path as the bottle
 - The 16384-token A/B on build `79fb5c1` measured 217.65 t/s with FA on and 1707.43 t/s with FA off. That build combined a 4x32 tile with custom split-K, so it did not isolate either scheduling change.
 - An upstream report on RDNA2 also measured scalar FA slowing sharply with context length when matrix cores were unavailable. Its 4-row result is useful evidence for testing smaller tiles, but it does not prove a Vega 56 fix.
 
-The current candidate keeps Vulkan FA enabled. It removes the failed 4x32/custom split-K combination and, for KV lengths of at least 1024, uses tiles with 1 to 4 rows for up to 8 query rows or 8 rows for larger query batches, all with 16 KV columns, on Windows GCN with 256-dimensional F16 K/V. Both variants use Q-register caching; the Vulkan driver version and actual FA dispatch shape are logged. It has not yet been benchmarked on the target Windows system.
+The current candidate keeps Vulkan FA enabled and caps scalar FA tiles on Windows with AMD's proprietary GCN driver: 8 rows when either head dimension exceeds 128, and 4 rows above 256. The 4-row cap is needed because 8 rows still spills at larger head sizes. It removes the Windows-only 16-column tile and Q-register cache, which were not isolated from each other and may increase register pressure. The Windows GCN F16 vector-load workaround remains enabled. This candidate has not yet been benchmarked on the target Windows system.
 
 See [Windows Vulkan prefill slowdown on Vega 56](docs/development/vulkan-vega56-prefill.md) for the detailed record.
 
 ## Fix candidate and scope
 
-The candidate changes only Vulkan FA scheduling for Windows with AMD's proprietary GCN driver and 256-dimensional F16 K/V. It does not disable FA or move attention to the CPU. Mask-block skip remains governed by the existing shape checks, since Gemma 4's pruned shared-layer path may have too few mask rows to use it. Other devices keep their existing dispatch behavior.
+The candidate changes scalar Vulkan FA tile sizing for Windows with AMD's proprietary GCN driver and head dimensions above 128. It does not disable FA or move attention to the CPU. Mask-block skip remains governed by the existing shape checks, since Gemma 4's pruned shared-layer path may have too few mask rows to use it. Other architectures and drivers keep their existing dispatch behavior.
 
 ## Validation status
 
@@ -88,7 +88,7 @@ git switch fix/vulkan-gcn-sparse-prefill
 git merge upstream/master
 ```
 
-If the `upstream` remote already exists, do not add it again; check with `git remote -v` first. After syncing, review `ggml/src/ggml-vulkan/ggml-vulkan.cpp`, `ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp`, and `ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl`. Confirm that the tuning remains limited to the Windows GCN large-head F16 scalar Flash Attention conditions described above.
+If the `upstream` remote already exists, do not add it again; check with `git remote -v` first. After syncing, review `ggml/src/ggml-vulkan/ggml-vulkan.cpp`, `ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp`, and `ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl`. Confirm that the row cap remains limited to the Windows AMD proprietary GCN scalar Flash Attention path with large head dimensions.
 
 ## Upstream llama.cpp
 

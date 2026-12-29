@@ -1432,6 +1432,13 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
         result.block_rows = std::min(result.block_rows, max_rows);
     }
 
+#ifdef _WIN32
+    if (device->driver_id == vk::DriverId::eAmdProprietary && device->architecture == AMD_GCN) {
+        const uint32_t max_rows = (hsk > 256 || hsv > 256) ? 4u : ((hsk > 128 || hsv > 128) ? 8u : result.block_rows);
+        result.block_rows       = std::min(result.block_rows, max_rows);
+    }
+#endif
+
     // On AMD RDNA, for small head sizes and big batch size the shader uses few registers, so too many subgroups get scheduled
     // at once and end up thrashing the cache. Fix this by setting a large (unused) shmem buffer that reduces occupancy.
     // This targets an occupancy of 4 subgroups per SIMD.
@@ -1447,25 +1454,6 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
             result.limit_occupancy_shmem = (n_rows < 4 ? 14 : 26) * 1024 / 4 / 4;
         }
     }
-
-#ifdef _WIN32
-    if (device->driver_id == vk::DriverId::eAmdProprietary && device->architecture == AMD_GCN && device->fp16 &&
-        f32acc && k_type == GGML_TYPE_F16 && v_type == GGML_TYPE_F16 && hsk == 256 && hsv == 256 && n_kv >= 1024 &&
-        n_rows > 0) {
-        // Shared-KV workloads can prefill only their selected output rows.
-        vk_fa_tuning_params tuned   = result;
-        tuned.block_rows            = n_rows <= 2 ? n_rows : (n_rows <= 8 ? 4 : 8);
-        tuned.block_cols            = 16;
-        tuned.row_split             = tuned.block_rows < 4 ? 1 : 4;
-        tuned.workgroup_size        = 256;
-        tuned.d_split               = 16;
-        tuned.shmem_staging         = 1;
-        tuned.limit_occupancy_shmem = 0;
-        if (ggml_vk_flash_attn_scalar_shmem_support(device, tuned, hsk, hsv, f32acc, k_type, v_type)) {
-            result = tuned;
-        }
-    }
-#endif
 
     return result;
 }
@@ -1664,7 +1652,6 @@ static constexpr uint32_t FA_FLAG_KV_INTERLEAVE = 1024;
 // cm1 and cm2: native fp8 QK and PV MMA, K/V read straight from the e4m3 cache
 static constexpr uint32_t FA_FLAG_FP8 = 4096;
 static constexpr uint32_t FA_FLAG_AMD_WINDOWS_F16_U2 = 8192;
-static constexpr uint32_t FA_FLAG_AMD_WINDOWS_Q_REG = 16384;
 
 vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool aligned, bool f32acc,
                                                   bool use_mask, bool use_mask_opt, bool use_logit_softcap, bool use_sparse, bool use_kv_rows, ggml_type k_type, ggml_type v_type,
@@ -1678,24 +1665,12 @@ vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_
 #endif
     const bool amd_windows_scalar_f16 = amd_windows_gcn && params.path == FA_SCALAR && hsk == 256 && hsv == 256 &&
                                         k_type == GGML_TYPE_F16 && v_type == GGML_TYPE_F16;
-    // Keep Q caching to FP32 accumulation; FP16 accumulation miscompiles on this driver.
-    const bool amd_windows_q_reg = amd_windows_scalar_f16 && device->fp16 && f32acc && params.block_rows <= 8 &&
-                                   params.block_cols == 16 && params.workgroup_size == 256 && params.d_split == 16 &&
-                                   params.row_split == (params.block_rows < 4 ? 1 : 4) && params.shmem_staging;
 
-    uint32_t flags = (use_mask_opt      ? 1 : 0) |
-                     (use_mask          ? 2 : 0) |
-                     (use_logit_softcap ? 4 : 0) |
-                     (old_amd_windows   ? 8 : 0) |
-                     (use_sparse        ? 16 : 0) |
-                     (params.q_in_regs  ? 32 : 0) |
-                     (params.flip       ? 64 : 0) |
-                     (params.flip_direct ? 128 : 0) |
-                     (params.flip_no_prefetch ? 2048 : 0) |
-                     (use_kv_rows       ? 512 : 0) |
-                     (use_fp8           ? FA_FLAG_FP8 : 0) |
-                     (amd_windows_scalar_f16 ? FA_FLAG_AMD_WINDOWS_F16_U2 : 0) |
-                     (amd_windows_q_reg ? FA_FLAG_AMD_WINDOWS_Q_REG : 0);
+    uint32_t flags = (use_mask_opt ? 1 : 0) | (use_mask ? 2 : 0) | (use_logit_softcap ? 4 : 0) |
+                     (old_amd_windows ? 8 : 0) | (use_sparse ? 16 : 0) | (params.q_in_regs ? 32 : 0) |
+                     (params.flip ? 64 : 0) | (params.flip_direct ? 128 : 0) | (params.flip_no_prefetch ? 2048 : 0) |
+                     (use_kv_rows ? 512 : 0) | (use_fp8 ? FA_FLAG_FP8 : 0) |
+                     (amd_windows_scalar_f16 ? FA_FLAG_AMD_WINDOWS_F16_U2 : 0);
 
     const uint32_t subgroup_size = params.disable_subgroups ? 0 : params.subgroup_size;
 

@@ -35,7 +35,7 @@ const uint32_t cols_per_thread = Bc / cols_per_iter;
 const uint32_t num_subgroups = SubGroupSize == 0 ? 0 : WorkGroupSize / SubGroupSize;
 const uint32_t mask_iters = (Bc * Br + WorkGroupSize - 1) / WorkGroupSize;
 #ifndef MMQ
-const bool Q_REG_CACHE = Q_IN_REGS || AMD_WINDOWS_Q_REG;
+const bool Q_REG_CACHE = Q_IN_REGS;
 const bool V_PREFETCH = Q_IN_REGS;
 const bool USE_EXP2 = !LOGIT_SOFTCAP;
 #else

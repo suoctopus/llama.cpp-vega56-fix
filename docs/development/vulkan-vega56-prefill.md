@@ -10,17 +10,17 @@ The target Windows logs identify the scalar Flash Attention path as the main per
 
 Pipeline statistics reported 256 VGPRs and 672 to 1920 bytes of scratch for some variants, consistent with register spilling. Build `79fb5c1` combined a 4x32 tile with custom split-K and measured 217.65 t/s with FA on versus 1707.43 t/s with FA off at 16384 tokens. Since both scheduling changes were combined, that result did not isolate either change.
 
-Gemma 4 shares KV across layers and prunes non-output tokens before the shared layers. During long-prompt evaluation this can leave those layers with only a few query rows while scanning a long KV history. This is a different FA workload from Qwen3.5 and explains why tuning that only applies to larger prefill batches could miss the affected Gemma path. The current candidate removes the custom split-K and 4x32 changes. For KV lengths of at least 1024, it selects tiles with 1 to 4 rows and 16 KV columns for up to 8 query rows, or 8 rows and 16 KV columns for larger query batches, on Windows AMD proprietary GCN with 256-dimensional F16 K/V. Both configurations use the existing Q-register shader variant.
+Gemma 4 shares KV across layers and prunes non-output tokens before the shared layers. During long-prompt evaluation this can leave those layers with only a few query rows while scanning a long KV history. The current candidate caps scalar FA tiles on Windows with AMD's proprietary GCN driver: at 8 rows for head dimensions above 128 and 4 rows above 256. Separate GCN reports show that a 16-row, 256-dimensional tile spills registers and that 8 rows can still spill above 256. The candidate removes the unisolated Windows-only 16-column tile and Q-register cache, while retaining the Windows F16 vector-load workaround.
 
 Mask-block skip has additional shape constraints and may remain off for the pruned shared-layer workload. The exact Windows-versus-Linux driver/compiler difference is still unproven; the backend logs driver version and actual FA dispatch dimensions to support diagnosis.
 
 ## Scope of the candidate
 
-The candidate keeps `GGML_OP_FLASH_ATTN_EXT` on Vulkan and changes only the dispatch and mask-skip selection for the target Windows GCN case. It does not fall back to CPU. Other devices keep their existing behavior.
+The candidate keeps `GGML_OP_FLASH_ATTN_EXT` on Vulkan and changes only scalar tile sizing for Windows with AMD's proprietary GCN driver and large head dimensions. It does not fall back to CPU. Other architectures and drivers keep their existing behavior.
 
 ## Validation status
 
-The diagnostic run used a Radeon RX Vega with the AMD proprietary Vulkan driver and Gemma 4 E2B Q4_K. Build `79fb5c1` measured 217.65 t/s with FA on and 1707.43 t/s with FA off at 16384 tokens. The current candidate has not been built or benchmarked on the target Windows system. A Linux Vulkan build cannot validate Windows proprietary-driver scheduling or generated VGPR/scratch statistics.
+The diagnostic run used a Radeon RX Vega with the AMD proprietary Vulkan driver and Gemma 4 E2B Q4_K. Build `79fb5c1` measured 217.65 t/s with FA on and 1707.43 t/s with FA off at 16384 tokens. The current candidate has not been benchmarked on the target Windows system. A Linux Vulkan build cannot validate Windows proprietary-driver scheduling or generated VGPR/scratch statistics.
 
 ## Reproducing the cache and prefill comparison
 
