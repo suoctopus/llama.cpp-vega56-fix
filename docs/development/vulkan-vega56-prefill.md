@@ -10,17 +10,28 @@ The target Windows logs identify the scalar Flash Attention path as the main per
 
 Pipeline statistics reported 256 VGPRs and 672 to 1920 bytes of scratch for some variants, consistent with register spilling. Build `79fb5c1` combined a 4x32 tile with custom split-K and measured 217.65 t/s with FA on versus 1707.43 t/s with FA off at 16384 tokens. Since both scheduling changes were combined, that result did not isolate either change.
 
-Gemma 4 shares KV across layers and prunes non-output tokens before the shared layers. During long-prompt evaluation this can leave those layers with only a few query rows while scanning a long KV history. The current candidate caps scalar FA tiles on Windows with AMD's proprietary GCN driver: at 8 rows for head dimensions above 128 and 4 rows above 256. For KV lengths of at least 4096, it also forces the existing split-K reduction path so each workgroup scans no more than about 2048 KV entries and grows its split-K scratch in 16 MiB steps to avoid repeated buffer rebuilding and synchronization at KV thresholds. This smaller split-K is an experiment to shorten long-running workgroups; its effect on stutter and overall throughput is not yet measured. Separate GCN reports show that a 16-row, 256-dimensional tile spills registers and that 8 rows can still spill above 256. The candidate removes the unisolated Windows-only 16-column tile and Q-register cache, while retaining the Windows F16 vector-load workaround.
+Gemma 4 shares KV across layers and prunes non-output tokens before the shared layers. During long-prompt evaluation this can leave those layers with only a few query rows while scanning a long KV history. The scalar FA path caps tiles on Windows with AMD's proprietary GCN driver at 8 rows for head dimensions above 128 and 4 rows above 256. For KV lengths of at least 4096, it also forces the existing split-K reduction path so each workgroup scans no more than about 2048 KV entries, bounding long-running GPU work on Windows GCN.
+
+For 512-wide heads, the final fix extends the AMD Windows F16 u2 K/V load path (previously 256-only) and sets the GCN prefill tuning (`n_rows > 8`) to `d_split=16`, `block_rows=4`, `block_cols=16`, shared-memory K/V staging and 256 threads when the shader shared-memory check passes. A GQA prefill head-fold experiment was benchmarked and dropped: it reduced K/V reads but lost parallelism on Vega 56 and was slower at every measured prompt length.
 
 Mask-block skip has additional shape constraints and may remain off for the pruned shared-layer workload. The exact Windows-versus-Linux driver/compiler difference is still unproven; the backend logs driver version and actual FA dispatch dimensions to support diagnosis.
 
 ## Scope of the candidate
 
-The candidate keeps `GGML_OP_FLASH_ATTN_EXT` on Vulkan and changes scalar tile sizing and split-K selection for Windows with AMD's proprietary GCN driver and large head dimensions. It does not fall back to CPU. Other architectures and drivers keep their existing behavior.
+The fix keeps `GGML_OP_FLASH_ATTN_EXT` on Vulkan and changes the Windows F16 vector-load workaround and scalar tile sizing for Windows with AMD's proprietary GCN driver and large head dimensions. It does not fall back to CPU. GCN 512-head models use the new prefill tuning only when shared memory fits; otherwise the previous tuning is kept. Other architectures and drivers keep their existing behavior. Temporary environment overrides and debug switches from the experiments were removed.
 
 ## Validation status
 
-The diagnostic run used a Radeon RX Vega with the AMD proprietary Vulkan driver and Gemma 4 E2B Q4_K. Build `79fb5c1` measured 217.65 t/s with FA on and 1707.43 t/s with FA off at 16384 tokens. The user reports that row caps and split-K improved prompt throughput and reduced severe stalls to mild stutters, but did not remove them. With FA enabled, reported cumulative prompt throughput fell from about 1408 t/s at 6152 tokens to 561 t/s at 19212 tokens, while the corresponding FA-disabled run stayed near 1810-2030 t/s. The user also observed higher GPU busy utilization with FA enabled. Utilization alone does not measure useful arithmetic throughput; the scalar FA shader can keep the GPU busy while delivering less work than the tiled matmul/softmax path, especially on Vega 56 with no matrix cores. The 2048-entry split-K cap is the next experiment, not yet tested on the target Windows system. A Linux Vulkan build cannot validate Windows proprietary-driver scheduling or generated VGPR/scratch statistics.
+Validated on a Radeon RX Vega with the AMD proprietary Vulkan driver, Gemma 4 E2B Q4_K, `llama-bench -fa on -b 2048 -ub 1024 -r 1 -n 0 -p 2048,4096,8192`:
+
+| KV cache | Build | pp2048 | pp4096 | pp8192 |
+| --- | --- | --- | --- | --- |
+| f16 | `311a3ae` (before) | 1947.18 | 1513.35 | 1041.47 |
+| f16 | `ac3ea34` (after) | 2640.75 | 2508.35 | 2229.87 |
+| q8_0 | `311a3ae` (before) | 1963.91 | 1505.83 | 1044.22 |
+| q8_0 | `ac3ea34` (after) | 2529.72 | 2461.17 | 2200.20 |
+
+FA-disabled f16 prefill measured 2377.66 t/s at 8192 tokens in an earlier run. Perplexity with FA on matched FA off closely (54.5561 vs 54.6760 over four 512-token chunks; a 4096-token run with split-K active gave 57.8604 with f16 KV and 56.7369 with q8_0 KV). Qwen3.5 4B (`476.78` vs `480.21` t/s at pp8192 with q8_0) and Qwen3.5 0.8B (`2374.96` vs `2388.71` t/s) were within run noise, as expected for 256-wide heads.
 
 ## Reproducing the cache and prefill comparison
 
@@ -37,4 +48,4 @@ Compare prompt-processing tokens per second and the reported KV-cache size and K
 
 ## Validation limits
 
-The backend builds on Linux, but this does not validate the Windows proprietary driver path. Final performance and shader spill checks require testing on the target Windows Vega 56 system. No single shader change has yet been measured in isolation on that hardware.
+The results above are from the target Windows Vega 56 system with the AMD proprietary Vulkan driver. A Linux Vulkan build cannot validate Windows proprietary-driver behavior or shader compilation results.
