@@ -59,7 +59,8 @@ jobs:
           $sourceSha = (git rev-parse --short=12 HEAD).Trim()
           $sourceCommit = (git rev-parse HEAD).Trim()
           $sourceBranch = "fix/vulkan-gcn-fa-prefill"
-          $tag = "vulkan-gcn-fa-prefill-$sourceSha-run${env:GITHUB_RUN_NUMBER}-attempt${env:GITHUB_RUN_ATTEMPT}"
+          $builtAt = (Get-Date).ToUniversalTime().ToString("yyyyMMdd-HHmmss")
+          $tag = "build-$builtAt-vulkan-gcn-fa-prefill-$sourceSha-run${env:GITHUB_RUN_NUMBER}-attempt${env:GITHUB_RUN_ATTEMPT}"
           $archive = "llama-win-vulkan-fa-fix-$sourceSha.zip"
           Compress-Archive -Path "build/bin/Release/*" -DestinationPath $archive -CompressionLevel Optimal
           "source_sha=$sourceSha" >> $env:GITHUB_OUTPUT
@@ -67,6 +68,7 @@ jobs:
           "source_branch=$sourceBranch" >> $env:GITHUB_OUTPUT
           "tag=$tag" >> $env:GITHUB_OUTPUT
           "archive=$archive" >> $env:GITHUB_OUTPUT
+          "built_at=$builtAt" >> $env:GITHUB_OUTPUT
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -88,9 +90,10 @@ jobs:
           RELEASE_ARCHIVE: ${{ steps.package.outputs.archive }}
           SOURCE_SHA: ${{ steps.package.outputs.source_sha }}
           SOURCE_COMMIT: ${{ steps.package.outputs.source_commit }}
+          BUILT_AT: ${{ steps.package.outputs.built_at }}
         run: |
-          $title = "[$env:SOURCE_BRANCH] Vulkan Vega 56 fix $env:SOURCE_SHA (run $env:GITHUB_RUN_NUMBER)"
-          $notes = "Built from branch $env:SOURCE_BRANCH at commit $env:SOURCE_COMMIT. Workflow run: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+          $title = "[$env:SOURCE_BRANCH] Vulkan Vega 56 fix $env:SOURCE_SHA (run $env:GITHUB_RUN_NUMBER, $env:BUILT_AT UTC)"
+          $notes = "Built from branch $env:SOURCE_BRANCH at commit $env:SOURCE_COMMIT. Built at $env:BUILT_AT UTC. Workflow run: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
           gh release create $env:RELEASE_TAG $env:RELEASE_ARCHIVE `
             --repo $env:GITHUB_REPOSITORY `
             --target $env:SOURCE_COMMIT `
