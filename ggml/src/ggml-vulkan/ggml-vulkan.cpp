@@ -2776,6 +2776,24 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 } else if (strcmp(gcn_tile, "l256x64") == 0) {
                     l_warptile_mmq = { 256, 128, 64, 32, 64, 32, 2, 4, 4, 1, 64 };
                     l_mmq_wg_denoms = { 128, 64, 1 };
+                } else if (strcmp(gcn_tile, "l256_w1") == 0) {
+                    l_warptile_mmq = { 256, 128, 128, 32, 64, 64, 1, 4, 4, 1, 64 };
+                    l_mmq_wg_denoms = { 128, 128, 1 };
+                } else if (strcmp(gcn_tile, "l256_wm128") == 0) {
+                    l_warptile_mmq = { 256, 128, 128, 32, 128, 32, 2, 4, 4, 1, 64 };
+                    l_mmq_wg_denoms = { 128, 128, 1 };
+                } else if (strcmp(gcn_tile, "l256_wn128") == 0) {
+                    l_warptile_mmq = { 256, 128, 128, 32, 32, 128, 2, 4, 4, 1, 64 };
+                    l_mmq_wg_denoms = { 128, 128, 1 };
+                } else if (strcmp(gcn_tile, "l256_tm8") == 0) {
+                    l_warptile_mmq = { 256, 128, 128, 32, 64, 64, 2, 8, 2, 1, 64 };
+                    l_mmq_wg_denoms = { 128, 128, 1 };
+                } else if (strcmp(gcn_tile, "l256_tm2") == 0) {
+                    l_warptile_mmq = { 256, 128, 128, 32, 64, 64, 2, 2, 8, 1, 64 };
+                    l_mmq_wg_denoms = { 128, 128, 1 };
+                } else if (strcmp(gcn_tile, "l512") == 0) {
+                    l_warptile_mmq = { 512, 128, 128, 32, 64, 32, 2, 4, 4, 1, 64 };
+                    l_mmq_wg_denoms = { 128, 128, 1 };
                 }
             }
         }
