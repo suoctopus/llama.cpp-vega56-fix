@@ -1489,31 +1489,6 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
             result.shmem_staging = 1;
             result.workgroup_size = result.subgroup_size * 8;
 
-            const char * gcn_fa_tune = getenv("GGML_VK_GCN_FA_TUNE");
-            if (gcn_fa_tune) {
-                if (strcmp(gcn_fa_tune, "r8") == 0) {
-                    result.block_rows = 8; result.block_cols = 32; result.row_split = 4; result.d_split = 16; result.workgroup_size = result.subgroup_size * 4;
-                } else if (strcmp(gcn_fa_tune, "r8bc16") == 0) {
-                    result.block_rows = 8; result.block_cols = 16; result.row_split = 4; result.d_split = 16; result.workgroup_size = result.subgroup_size * 4;
-                } else if (strcmp(gcn_fa_tune, "r16bc16") == 0) {
-                    result.block_rows = 16; result.block_cols = 16; result.row_split = 8; result.d_split = 16; result.workgroup_size = result.subgroup_size * 8;
-                } else if (strcmp(gcn_fa_tune, "r16bc8") == 0) {
-                    result.block_rows = 16; result.block_cols = 8; result.row_split = 8; result.d_split = 16; result.workgroup_size = result.subgroup_size * 8;
-                } else if (strcmp(gcn_fa_tune, "r16d8") == 0) {
-                    result.block_rows = 16; result.block_cols = 32; result.row_split = 8; result.d_split = 8; result.workgroup_size = result.subgroup_size * 8;
-                } else if (strcmp(gcn_fa_tune, "r16d32") == 0) {
-                    result.block_rows = 16; result.block_cols = 32; result.row_split = 8; result.d_split = 32; result.workgroup_size = result.subgroup_size * 8;
-                } else if (strcmp(gcn_fa_tune, "r16wg256") == 0) {
-                    result.block_rows = 16; result.block_cols = 32; result.row_split = 4; result.d_split = 16; result.workgroup_size = result.subgroup_size * 4;
-                } else if (strcmp(gcn_fa_tune, "r16bc16wg256") == 0) {
-                    result.block_rows = 16; result.block_cols = 16; result.row_split = 4; result.d_split = 16; result.workgroup_size = result.subgroup_size * 4;
-                } else if (strcmp(gcn_fa_tune, "qreg") == 0) {
-                    result.q_in_regs = true;
-                } else if (strcmp(gcn_fa_tune, "r16bc16qreg") == 0) {
-                    result.block_cols = 16; result.q_in_regs = true;
-                }
-            }
-
             const bool valid = (hsk % 64 == 0) && (hsv % 64 == 0) &&
                                result.workgroup_size <= device->properties.limits.maxComputeWorkGroupInvocations &&
                                result.workgroup_size <= device->properties.limits.maxComputeWorkGroupSize[0] &&
@@ -2396,9 +2371,8 @@ static bool ggml_vk_amd_large_tile_supported(const vk_device& device, ggml_type 
                     case GGML_TYPE_Q5_K:
                     case GGML_TYPE_Q6_K:
                     case GGML_TYPE_Q8_0:
-                        return true;
                     case GGML_TYPE_F16:
-                        return getenv("GGML_VK_GCN_MM_F16") != nullptr;
+                        return true;
                     default:
                         return false;
                 }
@@ -2788,22 +2762,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             // 512-thread 128x128 tile is the best Windows Vega prefill tuning (Qwen3.5 4B Q6_K +54% over medium tile).
             l_warptile_mmq = { 512, 128, 128, 32, 64, 32, 2, 2, 8, 1, 64 };
             l_mmq_wg_denoms = { 128, 128, 1 };
-            const char * f16_tile = getenv("GGML_VK_GCN_MM_F16");
-            if (f16_tile) {
-                if (strcmp(f16_tile, "l512") == 0) {
-                    l_warptile = { 512, 128, 128, 16, 64, 32, 2, 2, 8, 1, 64 };
-                } else if (strcmp(f16_tile, "l512_tm4") == 0) {
-                    l_warptile = { 512, 128, 128, 16, 64, 32, 2, 4, 4, 1, 64 };
-                } else if (strcmp(f16_tile, "l256") == 0) {
-                    l_warptile = { 256, 128, 128, 16, 64, 64, 2, 4, 4, 1, 64 };
-                } else if (strcmp(f16_tile, "l256_tm2") == 0) {
-                    l_warptile = { 256, 128, 128, 16, 64, 64, 2, 2, 8, 1, 64 };
-                }
-            }
-            const char * mmq_bk = getenv("GGML_VK_GCN_MM_BK");
-            if (mmq_bk) {
-                l_warptile_mmq[3] = (uint32_t)atoi(mmq_bk);
-            }
+            l_warptile = { 256, 128, 128, 16, 64, 64, 2, 4, 4, 1, 64 };
         }
 
         if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support) {
@@ -11905,8 +11864,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // K/V row lists often end in padding that the mask hides, so use it for them even with few rows per list.
     // With GQA every tile reads the mask opt bits of row block 0, so that block has to hold all query rows.
     bool use_mask_opt = mask && !use_sparse && (nem1 >= 32 || use_kv_rows) && (gqa_ratio == 1 || neq1 <= tuning_params.block_rows)
-                        && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16
-                        && (ctx->device->architecture != vk_device_architecture::AMD_GCN || HSK > 256 || HSV > 256 || getenv("GGML_VK_GCN_FA_MASK_OPT") != nullptr);
+                        && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16;
     vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc,
                                                                    mask != nullptr, use_mask_opt, logit_softcap != 0, use_sparse, use_kv_rows, k_type_eff, v_type_eff,
                                                                    bias_bins, gqa_tok, fp8.mode != FA_FP8_NONE);
@@ -12047,14 +12005,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 #ifdef _WIN32
     amd_gcn_split_k_limit = !use_sparse && tuning_params.path == FA_SCALAR &&
                             ctx->device->driver_id == vk::DriverId::eAmdProprietary &&
-                            ctx->device->architecture == AMD_GCN && (HSK > 128 || HSV > 128) && KV >= 4096;
+                            ctx->device->architecture == AMD_GCN && (HSK > 128 || HSV > 128) && KV > 16384;
     if (amd_gcn_split_k_limit) {
-        // Bound each workgroup's serial KV scan to reduce long-running GPU work on Windows GCN.
-        const char * split_kv_env = getenv("GGML_VK_GCN_FA_SPLIT_KV");
-        const uint32_t split_kv_step = split_kv_env ? (uint32_t)std::strtoul(split_kv_env, nullptr, 10) : 2048u;
-        if (split_kv_step > 0) {
-            split_k = std::max(split_k, CEIL_DIV(KV, split_kv_step));
-        }
+        // Bound each workgroup's serial KV scan for very long contexts on Windows GCN.
+        split_k = std::max(split_k, CEIL_DIV(KV, 2048u));
     }
 #endif
 
