@@ -17,15 +17,23 @@
 
 This repository is a focused fix derived from the official [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp). It targets severe long-prompt prefill slowdowns on Windows with a Radeon RX Vega 56, AMD's proprietary Vulkan driver, and Flash Attention enabled. It is not a new inference engine and it is not the official llama.cpp repository; apart from the changes listed below, it continues to use upstream llama.cpp.
 
-The default and maintenance branch is `fix/vulkan-gcn-fa-prefill`. The branch name reflects the scope: a general Windows Vulkan GCN Flash Attention prefill fix covering 128-, 256-, and 512-wide heads. All ongoing development happens on this branch. The repository keeps only this branch and `master`.
+The repository keeps three branches:
 
-The guiding rule for this fork is **minimal diff against `master`**: all non-prefill code stays aligned with upstream. The only code difference against `master` is the Windows AMD proprietary Vulkan GCN prefill performance tuning in:
+- `master` — upstream-aligned reference branch tracking `ggml-org/llama.cpp`. Currently synced to upstream master `6f307ed553de21f8b0164268d3d32fafea76cef9` (2026-12-30).
+- `fix/vulkan-gcn-fa-prefill` — default branch, based directly on `master`, containing the general Windows AMD proprietary Vulkan GCN fix and Vega 56 prefill/decode tuning for 128-, 256-, and 512-wide heads.
+- `prism/vulkan-gcn-fa-prefill` — Prism fork maintenance branch. Upstream source is `PrismML-Eng/llama.cpp` branch `prism` (currently synced to `052d48e208a21802e818d84de66bf20f2f1f4860`, 2026-12-30); the same Vega 56 fixes and optimizations are ported on top. See `README.md` on that branch for its upstream attribution and porting notes.
+
+The guiding rule for `fix/vulkan-gcn-fa-prefill` is **minimal diff against `master`**: all non-Vulkan-GCN code stays aligned with upstream. The only code differences against `master` are Windows AMD proprietary Vulkan GCN prefill/decode tuning in:
 
 - `ggml/src/ggml-vulkan/ggml-vulkan.cpp`
 - `ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp`
 - `ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl`
+- `ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_k.comp`
+- `ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q5_k.comp`
+- `ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q6_k.comp`
+- `ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq4_xs.comp`
 
-README files, the Windows build workflow, and the investigation note are the only other differences.
+README files, the Windows build workflows, and the investigation note are the only other differences. Future agents/developers: see [Syncing upstream and porting](#syncing-upstream-and-porting-to-all-branches) for the complete update/port procedure and current verification checklist.
 
 ## Why this fix exists
 
@@ -292,11 +300,16 @@ This branch only changes Windows AMD proprietary Vulkan GCN behavior. Linux Vulk
 
 ## Windows Vulkan build
 
-### GitHub Actions build workflow
+### GitHub Actions build workflows
 
-The `.github/workflows/build-win.yml` workflow builds the default branch `fix/vulkan-gcn-fa-prefill` on manual `workflow_dispatch`. The `ref` input defaults to `fix/vulkan-gcn-fa-prefill`; pass another branch, tag, or commit only when explicitly testing a different ref.
+There are two manual (`workflow_dispatch`) workflows:
 
-The workflow runs on `windows-2022`, installs Vulkan SDK `1.4.357.0`, and configures a universal x64 Vulkan Release build:
+- `.github/workflows/build-win-vulkan-gcn-fa-prefill.yml` — builds `fix/vulkan-gcn-fa-prefill`, uploads artifact `llama-win-vulkan-fa-fix`, creates archive `llama-win-vulkan-fa-fix-<sha>.zip`, and creates a GitHub release with tag `build-<UTC timestamp>-vulkan-gcn-fa-prefill-<sha>-run<run>-attempt<attempt>`.
+- `.github/workflows/build-win-prism-vulkan-gcn-fa-prefill.yml` — builds `prism/vulkan-gcn-fa-prefill`, uploads artifact `llama-win-vulkan-fa-prism`, creates archive `llama-win-vulkan-fa-prism-<sha>.zip`, and creates a GitHub release with tag `build-<UTC timestamp>-prism-vulkan-gcn-fa-prefill-<sha>-run<run>-attempt<attempt>`.
+
+Tags start with the UTC build timestamp (`yyyyMMdd-HHmmss`) so the newest release is lexicographically largest and appears first in the GitHub Releases UI; release notes include branch, commit, UTC time, and run link. Both workflows always build their fixed branch and do not accept a ref input.
+
+Each workflow runs on `windows-2022`, installs Vulkan SDK `1.4.357.0`, and configures a universal x64 Vulkan Release build:
 
 ```text
 -DGGML_VULKAN=ON
@@ -311,7 +324,11 @@ The workflow runs on `windows-2022`, installs Vulkan SDK `1.4.357.0`, and config
 -DLLAMA_BUILD_SERVER=ON
 ```
 
-It packages `llama-win-vulkan-fa-fix-<sha>.zip`, uploads the executables, DLLs, and archive as workflow artifacts, and creates a GitHub prerelease tag `vulkan-fix-<sha>-run<run>-attempt<attempt>`. Build outputs are intended for Windows x64 with a Vulkan-capable GPU; the fix only activates on the targeted Windows AMD GCN driver.
+It archives `build/bin/Release/*` (executables, DLLs, and shaders) into the zip above, uploads the same files and archive as workflow artifacts, and creates a `--latest` GitHub release. Build outputs are intended for Windows x64 with a Vulkan-capable GPU; the fix/tuning only activates on the targeted Windows AMD proprietary GCN driver.
+
+Release retention policy: after building and validating both branches, keep only the latest fix release and latest prism release (two releases total) and delete all older/experimental releases and tags.
+
+Temporary downloads, extraction directories, and profiling logs must stay under the repository-root temp directory on the target machine (`E:\My_Files\Download\llamacpp\tmp`), never in `C:\Users\...\AppData\Local\Temp`. Remove old experimental builds after verifying the latest two; keep the latest extracted build for local benchmarking.
 
 ### Local build
 
@@ -344,33 +361,93 @@ Also record GPU core/HBM clocks, power, temperature, and peak dedicated memory w
 
 ## Repository layout and maintenance policy
 
-- Main working branch: `fix/vulkan-gcn-fa-prefill` (default branch).
-- Reference branch: `master` (upstream-aligned base, kept in this repository).
-- Only two branches remain: this branch and `master`.
-- Code changes versus `master` are limited to Windows Vulkan GCN scalar FA prefill logic in the three files listed in [About this fork](#about-this-fork).
-- Documentation files and the Windows build workflow are allowed to differ; they must describe the actual fix and workflow default, not introduce code behavior.
+- `master`: upstream-aligned reference branch, synced from `ggml-org/llama.cpp` `master`. Currently `6f307ed553de21f8b0164268d3d32fafea76cef9`.
+- `fix/vulkan-gcn-fa-prefill`: default working branch; direct child of `master` plus the Vega 56 Vulkan GCN fix/tuning.
+- `prism/vulkan-gcn-fa-prefill`: Prism fork branch; based on `PrismML-Eng/llama.cpp` `prism` (currently `052d48e208a21802e818d84de66bf20f2f1f4860`) plus the ported Vega 56 Vulkan GCN fix/tuning.
+- Code changes on fix versus master are limited to the seven Vulkan files listed in [About this fork](#about-this-fork); lower-level details and rejected experiments are recorded in `docs/development/vulkan-vega56-prefill.md`.
+- Documentation files and the two Windows build workflows are allowed to differ; they must describe the actual fix and workflow defaults, not introduce code behavior.
 - Do not change the 512-wide 4-row staged configuration to 16 rows; the shared-memory guard exists for a reason.
-- Do not re-add temporary environment knobs, debug-only logging, or non-prefill formatting churn to the default branch. Keep code comments concise and keep unrelated upstream code untouched.
+- Do not re-add temporary environment knobs (`GGML_VK_GCN_FA_*`, `GGML_VK_GCN_MMV_*`), debug-only logging, or unrelated formatting churn. Keep code comments concise and keep unrelated upstream code untouched.
+- User machine conventions: builds require GitHub Actions (local machine has no cmake/cl/ninja); proxy is `http://127.0.0.1:26561`; all downloads/temp scripts/logs go under `E:\My_Files\Download\llamacpp\tmp`; build takes ~15 minutes and artifact is ~40 MB; GitHub artifact downloads through the proxy can be slow and should use resumable `curl -C -`.
+- Current final validation baseline (Windows Vega 56, AMD proprietary Vulkan, 32 KiB shared memory):
+  - Qwen3.5 4B Q6_K prefill: pp2048 `936.3`, pp4096 `894.7`, pp8192 `820.3-828.6`, pp16384 `705.5 t/s`.
+  - Qwen3.5 4B Q4_K_XL decode: `tg128/tg256` `57.7-57.8 t/s` (was `55.7-56.2`, +2.7~3.7%); PPL with `-b 1` = `5.0951`.
+  - Other models prefill: k2-Horizon 4B pp4096 `647.0`, nanbeige4.3 3B pp4096 `367.0`, Qwen3.5 0.8B pp4096 `3954.2 t/s`; Gemma 4 E2B within run-to-run noise.
+  - Other models decode `tg128`: Gemma 4 E2B `72.9`, k2-Horizon `61.3`, Qwen3.5 0.8B `128.0`, nanbeige4.3 `43.0 t/s`.
+  - Long-context server decode on Qwen3.5 4B Q4_K_XL: ~51 t/s @2K, ~50 @4K, ~46 @8K, ~47.5 @12K, ~46.4 @16K, ~44.3 @20K; FA is ~6.5% of decode at 8K.
 
-## Syncing with upstream llama.cpp
+## Syncing upstream and porting to all branches
 
-The Windows build workflow checks out this repository and builds `fix/vulkan-gcn-fa-prefill`; it does not build upstream `master` directly. Treat upstream `master` only as an update source: merge it into this branch, resolve Vulkan-related conflicts, then build and regression-test on Windows Vega 56.
-
-This repository retains upstream code history. After adding the upstream remote for the first time, sync with:
+### 1. Sync `master` with `ggml-org/llama.cpp`
 
 ```sh
-git remote add upstream https://github.com/ggml-org/llama.cpp.git
-git fetch upstream
-git switch fix/vulkan-gcn-fa-prefill
-git merge upstream/master
+git remote add upstream https://github.com/ggml-org/llama.cpp.git   # only if missing; check git remote -v
+git fetch upstream master
+git switch master
+git merge --ff-only upstream/master
 ```
 
-If `upstream` already exists, do not add it again; check with `git remote -v`. After syncing, review `ggml/src/ggml-vulkan/ggml-vulkan.cpp`, `ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp`, and `ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl`, then confirm:
+If fast-forward fails, inspect local `master` first; it should only track upstream. Record the new upstream master SHA in this README.
 
-- tuning is still gated to Windows AMD proprietary GCN scalar FA;
-- the 512-wide 4-row staging path is unchanged;
-- the 128/256-wide 16-row staged path and its shared-memory/workgroup checks are intact;
-- no debug output or non-prefill changes were introduced.
+### 2. Update `fix/vulkan-gcn-fa-prefill` from `master`
+
+```sh
+git switch fix/vulkan-gcn-fa-prefill
+git merge master
+```
+
+Resolve any conflicts in the seven Vulkan files (most likely none; upstream occasionally touches `ggml-vulkan.cpp` or shaders). Then review/verify:
+
+- `ggml_vk_amd_large_tile_supported()`: Windows AMD proprietary GCN returns true for `GGML_TYPE_COUNT`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `F16`; integer path remains false; RADV GCN keeps its own type table.
+- `ggml_vk_load_shaders()` chip tuning: Windows GCN proprietary overrides `l_warptile_mmq = {512,128,128,32,64,32,2,2,8,1,64}`, `l_mmq_wg_denoms = {128,128,1}`, `l_warptile = {256,128,128,16,64,64,2,4,4,1,64}` after generic chip tuning; `rm_iq = rm_kq` for GCN decode matvec.
+- `get_fa_tuning_params_scalar()` Windows GCN branches: 512-wide uses `block_rows=4, block_cols=16, d_split=16, row_split=4` (unchanged), `shmem_staging=1`, `workgroup_size=4*subgroup_size`; 256/128-wide use `block_rows=16, block_cols=32, d_split=16, row_split=8, shmem_staging=1, workgroup_size=8*subgroup_size` with shared-memory/workgroup validity guards. Do NOT apply the 16-row config to 512-wide heads.
+- `get_fa_pipeline_state()`: `FA_FLAG_AMD_WINDOWS_F16_U2` flag for Windows GCN scalar F16 K/V with 256/512 head dims.
+- `ggml_vk_flash_attn()`: `use_mask_opt` has no GCN architecture exclusion; `amd_gcn_split_k_limit` applies only when `KV > 16384` (forced split `CEIL_DIV(KV, 2048)`), split-K scratch grows in 16 MiB steps.
+- Decode shaders contain B-load hoisting for `mul_mat_vec_q4_k/q5_k/q6_k/iq4_xs.comp`; `q6_K` has no per-row shared-memory scale cache/barrier.
+- No `GGML_VK_GCN_*` experiment environment variables remain.
+
+### 3. Update `prism/vulkan-gcn-fa-prefill` from `PrismML-Eng/llama.cpp`
+
+Prism upstream remote is `prism` (`https://github.com/PrismML-Eng/llama.cpp.git`), branch `prism`.
+
+```sh
+git fetch prism prism
+git switch prism/vulkan-gcn-fa-prefill
+git merge prism/prism
+```
+
+Prism has fork-specific code in `ggml-vulkan.cpp` and custom `PQ2_0M` quantum handling in `flash_attn.comp`/`flash_attn_base.glsl` (and other files). Never copy the entire fix branch's Vulkan files over Prism files; port only the Vega 56 GCN hunks and preserve Prism-specific branches.
+
+### 4. Port fix changes to `prism/vulkan-gcn-fa-prefill`
+
+Useful diff commands:
+
+```sh
+git diff prism/vulkan-gcn-fa-prefill fix/vulkan-gcn-fa-prefill -- \
+  ggml/src/ggml-vulkan/ggml-vulkan.cpp \
+  ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp \
+  ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl \
+  ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_k.comp \
+  ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q5_k.comp \
+  ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q6_k.comp \
+  ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq4_xs.comp
+```
+
+For `flash_attn.comp`/`flash_attn_base.glsl`, the only expected difference between branches is Prism's `PQ2_0M` handling; keep Prism's version and confirm the GCN mask/tuning/U2 hunks are present. For the four `mul_mat_vec_*` decode shaders there is no Prism divergence except an upstream cast fix in `iq4_xs`, so those hunks can be copied/applied. For `ggml-vulkan.cpp`, port the checklist in step 2 manually into the Prism file (search for each function/marker above), since Prism's line numbers/adjacent code differ. Keep the two workflows and README files branch-specific (`build-win-prism-vulkan-gcn-fa-prefill.yml`, Prism artifact/release names).
+
+### 5. Build, validate, and clean releases
+
+1. Commit and push both branches to `origin`.
+2. Trigger both workflows (GitHub UI or REST `workflow_dispatch`), foreground-block until both runs complete, and download both artifacts into `E:\My_Files\Download\llamacpp\tmp`.
+3. Regressions to run:
+   - Prefill: Qwen3.5 4B Q6_K `pp2048/4096/8192/16384`, Gemma 4 E2B (512-wide guard), k2-Horizon/nanbeige (128-wide).
+   - Decode: Qwen3.5 4B Q4_K_XL `tg128/tg256` and other models; batch-1 PPL (`-b 1 -c 128`) must match baseline; prefill PPL on README corpus should match.
+   - Prism branch additionally verify a ternary-Bonsai/PQ2_0M model still loads and runs (Prism-specific path unaffected).
+4. Keep only the latest fix release and latest prism release; delete older releases and tags. Keep only the latest extracted build per branch under `E:\My_Files\Download\llamacpp\tmp`; clean old experiment directories/zips.
+
+### Rejected experiments / do not repeat
+
+Prefill: `-ub 2048` (VRAM leaves little context), further GDN/norm/GLU/elementwise work (GDN ~3.4%, norm+elementwise ~3-4%, low ROI), FA tile variants, packed f16x2 QK dot (`ACC_F16`+`dot_product_v2`), f32 accumulation, quantized matmul `BK=16/64`. Decode: large workgroup (`DMMV_WG_SIZE_LARGE`), other K-quant/standard-quant rows, small-matrix large workgroup, quantized `q8_0` KV cache, model-side `lm_head` re-quantization, NORM/CPY/GLU fusion (kept off mainline to ease syncing). Details and measurements are in README sections 5-7 and `docs/development/vulkan-vega56-prefill.md`.
 
 ## Upstream llama.cpp
 

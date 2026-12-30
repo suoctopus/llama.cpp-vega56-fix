@@ -17,15 +17,23 @@
 
 本仓库是从官方 [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) 派生的定向修复，重点解决 Windows 平台 Radeon RX Vega 56 使用 AMD 专有 Vulkan 驱动、开启 Flash Attention 后，长提示预填充异常变慢或卡住的问题。它不是新的推理引擎，也不是 llama.cpp 官方仓库；除下文列出的修改外，其余功能继续沿用上游 llama.cpp。
 
-默认分支和主要维护分支为 `fix/vulkan-gcn-fa-prefill`。分支名直接体现范围：这是一个覆盖 128、256、512 宽 head 的通用 Windows Vulkan GCN Flash Attention 预填充修复。后续开发都在该分支内进行，仓库中只保留这个分支和 `master`。
+仓库保留三个分支：
 
-本分支遵循**相对 `master` 最小化差异**的原则：所有与预填充性能无关的代码都保持与上游一致。相对 `master` 的代码差异仅限以下三个文件中的 Windows AMD 专有 Vulkan GCN 预填充性能调优：
+- `master`：与上游对齐的参考分支，跟踪 `ggml-org/llama.cpp`。当前已同步到上游 master `6f307ed553de21f8b0164268d3d32fafea76cef9`（2026-12-30）。
+- `fix/vulkan-gcn-fa-prefill`：默认分支，直接从 `master` 派生，包含 Windows AMD 专有 Vulkan GCN 的通用修复及 Vega 56 预填充/解码优化，覆盖 128、256、512 宽 head。
+- `prism/vulkan-gcn-fa-prefill`：Prism fork 维护分支。上游来源为 `PrismML-Eng/llama.cpp` 的 `prism` 分支（当前同步到 `052d48e208a21802e818d84de66bf20f2f1f4860`，2026-12-30），并在其上移植同样的 Vega 56 修复和优化。上游来源与移植说明见该分支的 `README.md`。
+
+`fix/vulkan-gcn-fa-prefill` 遵循**相对 `master` 最小化差异**的原则：所有与 Windows Vulkan GCN 无关的代码保持与上游一致。相对 `master` 的代码差异仅限以下七个文件中的 Windows AMD 专有 Vulkan GCN 预填充/解码调优：
 
 - `ggml/src/ggml-vulkan/ggml-vulkan.cpp`
 - `ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp`
 - `ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl`
+- `ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_k.comp`
+- `ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q5_k.comp`
+- `ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q6_k.comp`
+- `ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq4_xs.comp`
 
-除此之外，仅 README 文件、Windows 构建 workflow 和排查记录文档与上游不同。
+除此之外，仅 README 文件、Windows 构建 workflow 和排查记录文档与上游不同。后续接手者/开发者请阅读 [同步上游与分支移植](#同步上游与分支移植) 获取完整更新、移植流程和验证清单。
 
 ## 这个修复解决什么问题
 
@@ -294,7 +302,12 @@ U2 F16 加载兼容只适用于 head 维度恰好为 256 或 512 的 scalar F16 
 
 ### GitHub Actions 构建 workflow
 
-`.github/workflows/build-win.yml` 在手动 `workflow_dispatch` 时默认构建 `fix/vulkan-gcn-fa-prefill`。`ref` 输入默认值为 `fix/vulkan-gcn-fa-prefill`；只有明确需要测试其他 ref 时才传入其他分支、tag 或 commit。
+仓库有两个手动触发（`workflow_dispatch`）的 workflow：
+
+- `.github/workflows/build-win-vulkan-gcn-fa-prefill.yml`：构建 `fix/vulkan-gcn-fa-prefill`，上传 artifact `llama-win-vulkan-fa-fix`，生成压缩包 `llama-win-vulkan-fa-fix-<sha>.zip`，并创建 tag 为 `build-<UTC 时间戳>-vulkan-gcn-fa-prefill-<sha>-run<run>-attempt<attempt>` 的 GitHub Release。
+- `.github/workflows/build-win-prism-vulkan-gcn-fa-prefill.yml`：构建 `prism/vulkan-gcn-fa-prefill`，上传 artifact `llama-win-vulkan-fa-prism`，生成压缩包 `llama-win-vulkan-fa-prism-<sha>.zip`，并创建 tag 为 `build-<UTC 时间戳>-prism-vulkan-gcn-fa-prefill-<sha>-run<run>-attempt<attempt>` 的 GitHub Release。
+
+tag 以 UTC 编译时间戳（`yyyyMMdd-HHmmss`）开头，最新构建的 tag 字典序最大，因此始终排在最上方；release 正文写入分支、commit、UTC 时间和 run 链接。两个 workflow 都固定构建对应分支，不接受 ref 输入。
 
 Workflow 运行在 `windows-2022`，安装 Vulkan SDK `1.4.357.0`，并配置通用 x64 Vulkan Release 构建：
 
@@ -311,7 +324,11 @@ Workflow 运行在 `windows-2022`，安装 Vulkan SDK `1.4.357.0`，并配置通
 -DLLAMA_BUILD_SERVER=ON
 ```
 
-构建完成后打包为 `llama-win-vulkan-fa-fix-<sha>.zip`，上传可执行文件、DLL 和压缩包作为 workflow artifact，并创建 tag 为 `vulkan-fix-<sha>-run<run>-attempt<attempt>` 的 GitHub prerelease。产物面向 Windows x64 和支持 Vulkan 的 GPU；修复只会在目标 Windows AMD GCN 驱动上生效。
+构建完成后将 `build/bin/Release/*`（可执行文件、DLL 与 shader）打包为上述 zip，上传可执行文件、DLL 与压缩包作为 workflow artifact，并创建 `--latest` GitHub Release。产物面向 Windows x64 和支持 Vulkan 的 GPU；修复与调优只会在目标 Windows AMD 专有 GCN 驱动上生效。
+
+Release 保留策略：两个分支都构建验证完成后，只保留最新的 fix Release 和最新的 prism Release（共两个），其余旧版本和实验版本 Release/tag 全部删除。
+
+目标机器上的临时下载、解压目录和 profiling 日志必须放在仓库根目录下的 `E:\My_Files\Download\llamacpp\tmp`，不要放到 `C:\Users\...\AppData\Local\Temp`。验证最新两个构建后清理旧实验目录/压缩包，仅保留每个分支最新的解压构建用于本地测试。
 
 ### 本地构建
 
@@ -344,33 +361,93 @@ Workflow 运行在 `windows-2022`，安装 Vulkan SDK `1.4.357.0`，并配置通
 
 ## 仓库结构与维护约定
 
-- 主要工作分支：`fix/vulkan-gcn-fa-prefill`（默认分支）。
-- 参考分支：`master`（与上游对齐的基准，保留在本仓库中）。
-- 仓库中只保留这两个分支：本分支和 `master`。
-- 相对 `master` 的代码修改仅限 [本项目是什么](#本项目是什么) 中列出的三个文件中的 Windows Vulkan GCN scalar FA 预填充逻辑。
-- 文档和 Windows 构建 workflow 允许存在差异，但必须准确描述实际修复和 workflow 默认行为，不能引入代码行为变化。
+- `master`：与上游对齐的参考分支，跟踪 `ggml-org/llama.cpp` 的 `master`，当前为 `6f307ed553de21f8b0164268d3d32fafea76cef9`。
+- `fix/vulkan-gcn-fa-prefill`：默认开发分支，直接基于 `master` 加 Vega 56 Vulkan GCN 修复/调优。
+- `prism/vulkan-gcn-fa-prefill`：Prism fork 分支，基于 `PrismML-Eng/llama.cpp` 的 `prism`（当前 `052d48e208a21802e818d84de66bf20f2f1f4860`）并移植同样的 Vega 56 Vulkan GCN 修复/调优。
+- fix 相对 master 的代码修改仅限 [本项目是什么](#本项目是什么) 中列出的七个 Vulkan 文件；底层细节和被否决实验见 `docs/development/vulkan-vega56-prefill.md`。
+- 文档和两个 Windows 构建 workflow 允许存在差异，但必须准确描述实际修复和 workflow 默认行为，不能引入代码行为变化。
 - 不要把 512 宽的 4 行 staging 配置改成 16 行；共享内存检查是有原因的。
-- 不要在默认分支恢复临时环境变量开关、仅调试用日志或与预填充无关的格式化改动。代码注释保持简洁，无关上游代码保持不动。
+- 不要在默认分支恢复临时环境变量开关（`GGML_VK_GCN_FA_*`、`GGML_VK_GCN_MMV_*`）、仅调试用日志或无关格式化改动。代码注释保持简洁，无关上游代码保持不动。
+- 本机工作约定：本地没有 cmake/cl/ninja，必须通过 GitHub Actions 构建；代理为 `http://127.0.0.1:26561`；所有下载/临时脚本/日志放在 `E:\My_Files\Download\llamacpp\tmp`；单次构建约 15 分钟、产物约 40 MB；通过代理下载 artifact 可能超时，使用可续传 `curl -C -`。
+- 当前最终验证基线（Windows Vega 56，AMD 专有 Vulkan，32 KiB 共享内存）：
+  - Qwen3.5 4B Q6_K 预填充：pp2048 `936.3`、pp4096 `894.7`、pp8192 `820.3-828.6`、pp16384 `705.5 t/s`。
+  - Qwen3.5 4B Q4_K_XL 解码：`tg128/tg256` `57.7-57.8 t/s`（原 `55.7-56.2`，+2.7~3.7%）；`-b 1` PPL = `5.0951`。
+  - 其他模型预填充：k2-Horizon 4B pp4096 `647.0`、nanbeige4.3 3B pp4096 `367.0`、Qwen3.5 0.8B pp4096 `3954.2 t/s`；Gemma 4 E2B 在波动范围内。
+  - 其他模型解码 `tg128`：Gemma 4 E2B `72.9`、k2-Horizon `61.3`、Qwen3.5 0.8B `128.0`、nanbeige4.3 `43.0 t/s`。
+  - Qwen3.5 4B Q4_K_XL 长上下文 server 解码：2K 约 51 t/s、4K 约 50、8K 约 46、12K 约 47.5、16K 约 46.4、20K 约 44.3 t/s；8K 时 FA 约占 decode 的 6.5%。
 
-## 与官方 llama.cpp 同步
+## 同步上游与分支移植
 
-Windows 构建 workflow 会 checkout 本仓库并默认构建 `fix/vulkan-gcn-fa-prefill`，不会直接构建上游 `master`。上游 `master` 仅作为更新来源：将其合并到本分支，解决 Vulkan 相关冲突后，再从本分支构建并在 Windows Vega 56 上回归测试。
-
-本仓库保留上游代码历史。首次添加上游 remote 后，可按以下方式同步：
+### 1. 将 `master` 同步到 `ggml-org/llama.cpp`
 
 ```sh
-git remote add upstream https://github.com/ggml-org/llama.cpp.git
-git fetch upstream
-git switch fix/vulkan-gcn-fa-prefill
-git merge upstream/master
+git remote add upstream https://github.com/ggml-org/llama.cpp.git   # 只有缺失时添加，先用 git remote -v 确认
+git fetch upstream master
+git switch master
+git merge --ff-only upstream/master
 ```
 
-如果 `upstream` 已存在，不要重复添加，先用 `git remote -v` 确认。同步后重点检查 `ggml/src/ggml-vulkan/ggml-vulkan.cpp`、`ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp` 和 `ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl`，并确认：
+如果 fast-forward 失败，先检查本地 `master`；它应只跟踪上游。同步后更新本 README 中的上游 master SHA。
 
-- 调优仍只作用于 Windows AMD 专有 GCN scalar FA；
-- 512 宽的 4 行 staging 路径未改变；
-- 128/256 宽的 16 行 staging 路径及其共享内存/workgroup 检查完整；
-- 没有引入调试输出或与预填充无关的修改。
+### 2. 用 `master` 更新 `fix/vulkan-gcn-fa-prefill`
+
+```sh
+git switch fix/vulkan-gcn-fa-prefill
+git merge master
+```
+
+解决七个 Vulkan 文件中的冲突（通常没有冲突；上游偶尔修改 `ggml-vulkan.cpp` 或 shader），然后重点检查/确认：
+
+- `ggml_vk_amd_large_tile_supported()`：Windows AMD 专有 GCN 对 `GGML_TYPE_COUNT`、`Q4_K`、`Q5_K`、`Q6_K`、`Q8_0`、`F16` 返回 true；整数路径保持 false；RADV GCN 保留自己的类型表。
+- `ggml_vk_load_shaders()` 芯片调优：Windows GCN 专有驱动在通用芯片调优之后覆盖 `l_warptile_mmq = {512,128,128,32,64,32,2,2,8,1,64}`、`l_mmq_wg_denoms = {128,128,1}`、`l_warptile = {256,128,128,16,64,64,2,4,4,1,64}`；GCN 解码 matvec 设置 `rm_iq = rm_kq`。
+- `get_fa_tuning_params_scalar()` Windows GCN 分支：512 宽使用 `block_rows=4, block_cols=16, d_split=16, row_split=4`（不变）、`shmem_staging=1`、`workgroup_size=4*subgroup_size`；256/128 宽使用 `block_rows=16, block_cols=32, d_split=16, row_split=8, shmem_staging=1, workgroup_size=8*subgroup_size`，并保留共享内存/workgroup 有效性检查。不要把 16 行配置用于 512 宽 head。
+- `get_fa_pipeline_state()`：Windows GCN scalar F16 K/V 且 head 为 256/512 时启用 `FA_FLAG_AMD_WINDOWS_F16_U2`。
+- `ggml_vk_flash_attn()`：`use_mask_opt` 不再排除 GCN；`amd_gcn_split_k_limit` 仅在 `KV > 16384` 生效（强制 split `CEIL_DIV(KV, 2048)`），split-K scratch 按 16 MiB 阶梯增长。
+- 解码 shader 中 `mul_mat_vec_q4_k/q5_k/q6_k/iq4_xs.comp` 保留 B 向量加载提升；`q6_K` 不包含每行 shared memory scale cache/barrier。
+- 代码中不得残留 `GGML_VK_GCN_*` 实验环境变量。
+
+### 3. 从 `PrismML-Eng/llama.cpp` 更新 `prism/vulkan-gcn-fa-prefill`
+
+Prism 上游 remote 为 `prism`（`https://github.com/PrismML-Eng/llama.cpp.git`），分支 `prism`。
+
+```sh
+git fetch prism prism
+git switch prism/vulkan-gcn-fa-prefill
+git merge prism/prism
+```
+
+Prism 在 `ggml-vulkan.cpp` 有 fork 自定义代码，并在 `flash_attn.comp`/`flash_attn_base.glsl` 中有自定义 `PQ2_0M` 量化处理（以及其他文件）。禁止用 fix 分支的整个 Vulkan 文件覆盖 Prism 文件；只移植 Vega 56 GCN hunk，保留 Prism 特有条目。
+
+### 4. 将 fix 的改动移植到 `prism/vulkan-gcn-fa-prefill`
+
+可用的比对命令：
+
+```sh
+git diff prism/vulkan-gcn-fa-prefill fix/vulkan-gcn-fa-prefill -- \
+  ggml/src/ggml-vulkan/ggml-vulkan.cpp \
+  ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp \
+  ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl \
+  ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_k.comp \
+  ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q5_k.comp \
+  ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q6_k.comp \
+  ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq4_xs.comp
+```
+
+`flash_attn.comp`/`flash_attn_base.glsl` 两分支的预期差异只有 Prism 的 `PQ2_0M` 处理；保留 Prism 版本并确认 GCN mask/调优/U2 hunk 都在。四个 `mul_mat_vec_*` 解码 shader 除 `iq4_xs` 一个上游 cast 修复外没有 Prism 定制差异，可直接应用这些 hunk。`ggml-vulkan.cpp` 需按第 2 步清单逐项手动移植到 Prism 文件（函数/标记位置不同，行号不同）。两个 workflow 与 README 保持分支专用（`build-win-prism-vulkan-gcn-fa-prefill.yml`、Prism artifact/release 名称）。
+
+### 5. 构建、验证并清理 Release
+
+1. 将两个分支提交并推送到 `origin`。
+2. 触发两个 workflow（GitHub UI 或 REST `workflow_dispatch`），前台阻塞等待完成，并将两个产物下载到 `E:\My_Files\Download\llamacpp\tmp`。
+3. 回归验证：
+   - 预填充：Qwen3.5 4B Q6_K `pp2048/4096/8192/16384`、Gemma 4 E2B（512 宽保护）、k2-Horizon/nanbeige（128 宽）。
+   - 解码：Qwen3.5 4B Q4_K_XL `tg128/tg256` 及其他模型；batch=1 PPL（`-b 1 -c 128`）必须与基线一致；预填充 PPL 与基线一致。
+   - Prism 分支额外确认 ternary-Bonsai/PQ2_0M 模型仍能正常加载运行（Prism 特有条目未受影响）。
+4. 只保留最新 fix Release 和最新 prism Release，其余 Release/tag 全部删除；`tmp` 下每个分支仅保留最新解压构建，清理旧实验目录/压缩包。
+
+### 已否决实验 / 不要重复
+
+预填充：`-ub 2048`（显存导致上下文太小）、GDN/norm/GLU/elementwise 进一步优化（GDN 约 3.4%，norm+elementwise 约 3-4%，收益低）、FA tile 变体、打包 f16x2 QK 点积（`ACC_F16`+`dot_product_v2`）、f32 累加、量化 matmul `BK=16/64`。解码：large workgroup（`DMMV_WG_SIZE_LARGE`）、其他 K-quant/标准量化行数、小矩阵 large workgroup、量化 `q8_0` KV cache、模型侧 `lm_head` 再量化、NORM/CPY/GLU 融合（为便于跟主线而放弃）。详细数据见 README 第 5-7 节和 `docs/development/vulkan-vega56-prefill.md`。
 
 ## 官方 llama.cpp
 
