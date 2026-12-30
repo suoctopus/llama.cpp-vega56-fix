@@ -7561,6 +7561,11 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
     if (getenv("GGML_VK_GCN_MMV_LARGE") != nullptr) {
         dmmv_wg = DMMV_WG_SIZE_LARGE;
     }
+    if (const char * gcn_mmv_large_maxm = getenv("GGML_VK_GCN_MMV_LARGE_MAXM")) {
+        if (m <= (uint32_t)atoi(gcn_mmv_large_maxm)) {
+            dmmv_wg = DMMV_WG_SIZE_LARGE;
+        }
+    }
 
     const size_t dst_idx = d_type == GGML_TYPE_BF16;
     if (b_type == GGML_TYPE_Q8_1) {
