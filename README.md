@@ -141,7 +141,31 @@ FA tile variants (8/16 rows, 8/16/32 columns, d_split 8/16/32, 256/512 threads, 
 
 Perplexity after the follow-up matched baseline exactly on the local corpus: Qwen3.5 4B `5.7729`, Gemma 4 E2B `11.3278`, nanbeige4.3 3B `8.9008`.
 
-### 7. What was intentionally left unchanged
+### 7. Decode optimization and long-context profiling
+
+Qwen3.5 4B Q4_K_XL decode profiling (`GGML_VK_PERF_LOGGER=1`) showed `MUL_MAT_VEC` at ~83% of per-token time, norm at ~6.6%, elementwise/copy at ~4.7%, GDN/SSM at ~3.4%, and FA at ~1.3% for short context. At 8K context FA grows to ~6.5% (1.53 ms) of decode time. A `llama-server` sweep showed decode slowdown with context length on Vega 56: ~51 t/s at 2K, ~46 t/s at 8K, and ~44 t/s at 20K (empty-context `tg128` ~55-56 t/s).
+
+Kept changes:
+
+- GCN IQ matvec rows per workgroup changed from 8 to 4 (`rm_iq = rm_kq`), improving IQ4_XS decode.
+- Activation B loads hoisted out of the row loop in the Q4_K, Q5_K, Q6_K, and IQ4_XS decode matvec shaders.
+- Q6_K decode matvec per-row shared-memory scale cache and `barrier()` removed; scales are loaded directly.
+
+Rejected after A/B tests: large workgroups (all-matrix and small-matrix selection), K-quant rows 1/2/8, standard-quant rows 1/4, and quantized KV cache (q8_0 KV was slower at 20K: ~40.2 vs ~44.3 t/s). Model-side `lm_head` quantization and norm/CPY/GLU fusion were left out of scope.
+
+Decode results on the Vega 56:
+
+| Model / test | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| Qwen3.5 4B Q4_K_XL tg128 | 55.7 t/s | **57.8 t/s** | **+3.7%** |
+| Gemma 4 E2B Q4_K_XL tg128 | 72.6 t/s | 72.9 t/s | neutral |
+| Qwen3.5 0.8B Q8_0 tg128 | 126.9 t/s | 128.0 t/s | +0.9% |
+| k2-Horizon 4B Q4_K_M tg128 | 59.2 t/s | 61.3 t/s | +3.5% |
+| nanbeige4.3 3B Q4_K_M tg128 | 42.8 t/s | 43.0 t/s | neutral |
+
+Decode correctness was verified with batch-1 perplexity (`-b 1`): Qwen3.5 4B Q4_K_XL matched baseline exactly at `5.0951`.
+
+### 8. What was intentionally left unchanged
 
 - Mask-block skip retains upstream shape checks; on GCN it remains disabled for heads up to 256.
 - No model-specific branches, no fallback to CPU, no changes to Linux/other-GPU dispatch, and no debug logging added to the default build.

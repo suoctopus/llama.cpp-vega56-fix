@@ -58,6 +58,20 @@ Experiments that did not help and were reverted: FA tile variants (8/16 rows, 8/
 
 Final combined Vega 56 results: Qwen3.5 4B Q6_K pp2048 `923.5 -> 936.3 t/s`, pp4096 `872.9 -> 894.7 t/s`, pp8192 `799.0 -> 820.3-828.6 t/s`, pp16384 `688.8 -> 705.5 t/s`; k2-Horizon 4B pp4096 `599.0 -> 647.0 t/s`; nanbeige4.3 3B pp4096 `341.3 -> 367.0 t/s`; Qwen3.5 0.8B pp4096 `3877.9 -> 3954.2 t/s`; Gemma 4 E2B within noise. PPL matched baseline exactly (Qwen3.5 4B 5.7729, Gemma 4 E2B 11.3278, nanbeige4.3 3B 8.9008).
 
+## Decode optimization
+
+Decode profiling of Qwen3.5 4B Q4_K_XL showed `MUL_MAT_VEC` at ~83%, norm ~6.6%, elementwise/copy ~4.7%, GDN/SSM ~3.4%, and FA ~1.3% at short context. On `llama-server`, decode was ~51 t/s at 2K, ~46 t/s at 8K, and ~44 t/s at 20K context; at 8K FA was ~6.5% (1.53 ms) per token.
+
+Kept changes:
+
+- GCN `rm_iq = rm_kq` (4 rows per workgroup instead of 8) for IQ-quantized decode matvec.
+- Hoist activation B loads out of the row loop in `mul_mat_vec_q4_k.comp`, `mul_mat_vec_q5_k.comp`, `mul_mat_vec_q6_k.comp`, and `mul_mat_vec_iq4_xs.comp`.
+- Remove the Q6_K per-row shared-memory scale cache and `barrier()`; load scales directly.
+
+Rejected: large workgroups, other row counts, quantized q8_0 KV cache (slower at 20K), model-side lm_head re-quantization, norm/CPY/GLU fusion.
+
+Qwen3.5 4B Q4_K_XL `tg128`: `55.7 -> 57.8 t/s` (+3.7%). Other models: Gemma 4 E2B `72.6 -> 72.9`, Qwen3.5 0.8B `126.9 -> 128.0`, k2-Horizon `59.2 -> 61.3`, nanbeige4.3 `42.8 -> 43.0 t/s`. Batch-1 PPL matched baseline (`5.0951`).
+
 ## Validation status
 
 Validated on a Radeon RX Vega with the AMD proprietary Vulkan driver. Gemma 4 E2B Q4_K, `llama-bench -fa on -b 2048 -ub 1024 -r 1 -n 0 -p 2048,4096,8192`:

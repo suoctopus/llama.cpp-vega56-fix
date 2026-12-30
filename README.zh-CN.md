@@ -141,7 +141,31 @@ l_mmq_wg_denoms = { 128, 128, 1 }
 
 在本地语料上，后续优化的 PPL 与基线完全一致：Qwen3.5 4B `5.7729`，Gemma 4 E2B `11.3278`，nanbeige4.3 3B `8.9008`。
 
-### 7. 刻意保持不变的部分
+### 7. 解码优化与长上下文 profiling
+
+对 Qwen3.5 4B Q4_K_XL 做解码 profiling（`GGML_VK_PERF_LOGGER=1`）：短上下文下 `MUL_MAT_VEC` 约占每 token 时间的 83%，norm 约 6.6%，elementwise/copy 约 4.7%，GDN/SSM 约 3.4%，FA 约 1.3%；8K 上下文时 FA 上升到约 6.5%（1.53 ms）。用 `llama-server` 实测 Vega 56 解码随上下文长度下降：2K 约 51 t/s，8K 约 46 t/s，20K 约 44 t/s（空上下文 `tg128` 约 55-56 t/s）。
+
+保留的改动：
+
+- GCN IQ 量化 matvec 每 workgroup 行数从 8 调整为 4（`rm_iq = rm_kq`），提升 IQ4_XS 解码；
+- Q4_K/Q5_K/Q6_K/IQ4_XS 解码 matvec shader 将 activation B 向量加载提升到行循环外；
+- Q6_K 解码 matvec 移除每行 shared memory scale cache 与 `barrier()`，改为直接读取 scales。
+
+经 A/B 测试放弃：large workgroup（全矩阵与仅小矩阵均无稳定收益）、K-quant 行数 1/2/8、标准量化行数 1/4、量化 KV cache（q8_0 KV 在 20K 反而变慢：约 40.2 vs 44.3 t/s）。模型侧 `lm_head` 量化与 norm/CPY/GLU 融合不在范围内。
+
+Vega 56 解码实测：
+
+| 模型 / 测试 | Before | After | 变化 |
+| --- | ---: | ---: | ---: |
+| Qwen3.5 4B Q4_K_XL tg128 | 55.7 t/s | **57.8 t/s** | **+3.7%** |
+| Gemma 4 E2B Q4_K_XL tg128 | 72.6 t/s | 72.9 t/s | 基本持平 |
+| Qwen3.5 0.8B Q8_0 tg128 | 126.9 t/s | 128.0 t/s | +0.9% |
+| k2-Horizon 4B Q4_K_M tg128 | 59.2 t/s | 61.3 t/s | +3.5% |
+| nanbeige4.3 3B Q4_K_M tg128 | 42.8 t/s | 43.0 t/s | 基本持平 |
+
+解码正确性用 batch=1 perplexity（`-b 1`）验证，Qwen3.5 4B Q4_K_XL 与基线完全一致：`5.0951`。
+
+### 8. 刻意保持不变的部分
 
 - mask-block skip 保持上游的 shape 条件；在 GCN 上 head 不大于 256 时仍不启用。
 - 不增加按模型名分支、不回退 CPU、不改变 Linux/其他 GPU dispatch，也不在默认构建中加入调试日志。
