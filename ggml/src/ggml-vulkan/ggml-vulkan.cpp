@@ -2361,6 +2361,22 @@ static bool ggml_vk_fa_scalar_uses_mmq(const vk_device& device, ggml_type k_type
 static bool ggml_vk_amd_large_tile_supported(const vk_device& device, ggml_type type = GGML_TYPE_COUNT, bool is_int = false) {
     if (device->architecture == AMD_GCN) {
         if (device->driver_id != vk::DriverId::eMesaRadv) {
+            const char * gcn_tile = getenv("GGML_VK_GCN_MM_TILE");
+            if (device->driver_id == vk::DriverId::eAmdProprietary && gcn_tile && strcmp(gcn_tile, "0") != 0) {
+                if (is_int) {
+                    return false;
+                }
+                switch (type) {
+                    case GGML_TYPE_COUNT:
+                    case GGML_TYPE_Q4_K:
+                    case GGML_TYPE_Q5_K:
+                    case GGML_TYPE_Q6_K:
+                    case GGML_TYPE_Q8_0:
+                        return true;
+                    default:
+                        return false;
+                }
+            }
             return false;
         }
         // Select types by net prefill gain on RADV/Vega 20.
@@ -2741,6 +2757,28 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         l_align = 128;
         m_align =  64;
         s_align =  32;
+
+        if (device->architecture == AMD_GCN && device->driver_id == vk::DriverId::eAmdProprietary) {
+            const char * gcn_tile = getenv("GGML_VK_GCN_MM_TILE");
+            if (gcn_tile) {
+                if (strcmp(gcn_tile, "l256") == 0) {
+                    l_warptile_mmq = { 256, 128, 128, 32, 64, 64, 2, 4, 4, 1, 64 };
+                    l_mmq_wg_denoms = { 128, 128, 1 };
+                } else if (strcmp(gcn_tile, "l128") == 0) {
+                    l_warptile_mmq = { 128, 128, 128, 32, 128, 64, 2, 4, 4, 1, 64 };
+                    l_mmq_wg_denoms = { 128, 128, 1 };
+                } else if (strcmp(gcn_tile, "l128x64") == 0) {
+                    l_warptile_mmq = { 128, 128, 64, 32, 64, 64, 2, 4, 4, 1, 64 };
+                    l_mmq_wg_denoms = { 128, 64, 1 };
+                } else if (strcmp(gcn_tile, "l64x128") == 0) {
+                    l_warptile_mmq = { 128, 64, 128, 32, 64, 64, 2, 4, 4, 1, 64 };
+                    l_mmq_wg_denoms = { 64, 128, 1 };
+                } else if (strcmp(gcn_tile, "l256x64") == 0) {
+                    l_warptile_mmq = { 256, 128, 64, 32, 64, 32, 2, 4, 4, 1, 64 };
+                    l_mmq_wg_denoms = { 128, 64, 1 };
+                }
+            }
+        }
 
         if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support) {
             // Xe1/Xe2/Xe3 with coopmat enabled - warptile performance tuning
