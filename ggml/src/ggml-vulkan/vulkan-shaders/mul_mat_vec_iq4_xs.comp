@@ -14,10 +14,20 @@ FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 void calc_superblock(const uint a_offset, const uint b_offset, const uint ib32, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
     const uint y_idx = i * QUANT_K + 32 * ib32;
 
+    vec4 b0[NUM_COLS][4];
+    vec4 b1[NUM_COLS][4];
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        const uint boff = j * p.batch_stride_b + b_offset;
+        [[unroll]] for (uint l = 0; l < 4; ++l) {
+            b0[j][l] = load_b_vec4((boff + y_idx) / 4 + l);
+            b1[j][l] = load_b_vec4((boff + y_idx) / 4 + 4 + l);
+        }
+    }
+
     uint ibi = a_offset + first_row * num_blocks_per_row + i;
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
         const float d = float(data_a[ibi].d);
-        const uint sl = (data_a[ibi].scales_l[ib32/2] >> (4 * (ib32 & 1))) & 0xF;
+        const uint sl = (uint(data_a[ibi].scales_l[ib32/2]) >> (4 * (ib32 & 1))) & 0xF;
         const uint sh = (data_a[ibi].scales_h >> (2 * ib32)) & 3;
         const float dscale = d * float(int(sl | (sh << 4)) - 32);
 
@@ -32,17 +42,14 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint ib32, 
             const u8vec4 q1 = unpack8((w >> 4) & 0x0F0F0F0F);
 
             [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-                const vec4 b0 = load_b_vec4((j*p.batch_stride_b + b_offset + y_idx) / 4 + l);
-                const vec4 b1 = load_b_vec4((j*p.batch_stride_b + b_offset + y_idx) / 4 + 4 + l);
-
-                sum[j] = fma(FLOAT_TYPE(b0.x), FLOAT_TYPE(kvalues_iq4nl[q0.x]),
-                        fma(FLOAT_TYPE(b0.y), FLOAT_TYPE(kvalues_iq4nl[q0.y]),
-                        fma(FLOAT_TYPE(b0.z), FLOAT_TYPE(kvalues_iq4nl[q0.z]),
-                        fma(FLOAT_TYPE(b0.w), FLOAT_TYPE(kvalues_iq4nl[q0.w]),
-                        fma(FLOAT_TYPE(b1.x), FLOAT_TYPE(kvalues_iq4nl[q1.x]),
-                        fma(FLOAT_TYPE(b1.y), FLOAT_TYPE(kvalues_iq4nl[q1.y]),
-                        fma(FLOAT_TYPE(b1.z), FLOAT_TYPE(kvalues_iq4nl[q1.z]),
-                        fma(FLOAT_TYPE(b1.w), FLOAT_TYPE(kvalues_iq4nl[q1.w]),
+                sum[j] = fma(FLOAT_TYPE(b0[j][l].x), FLOAT_TYPE(kvalues_iq4nl[q0.x]),
+                        fma(FLOAT_TYPE(b0[j][l].y), FLOAT_TYPE(kvalues_iq4nl[q0.y]),
+                        fma(FLOAT_TYPE(b0[j][l].z), FLOAT_TYPE(kvalues_iq4nl[q0.z]),
+                        fma(FLOAT_TYPE(b0[j][l].w), FLOAT_TYPE(kvalues_iq4nl[q0.w]),
+                        fma(FLOAT_TYPE(b1[j][l].x), FLOAT_TYPE(kvalues_iq4nl[q1.x]),
+                        fma(FLOAT_TYPE(b1[j][l].y), FLOAT_TYPE(kvalues_iq4nl[q1.y]),
+                        fma(FLOAT_TYPE(b1[j][l].z), FLOAT_TYPE(kvalues_iq4nl[q1.z]),
+                        fma(FLOAT_TYPE(b1[j][l].w), FLOAT_TYPE(kvalues_iq4nl[q1.w]),
                         sum[j]))))))));
             }
         }

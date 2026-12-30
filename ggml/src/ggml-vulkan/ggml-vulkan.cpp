@@ -2333,6 +2333,22 @@ static bool ggml_vk_fa_scalar_uses_mmq(const vk_device& device, ggml_type k_type
 static bool ggml_vk_amd_large_tile_supported(const vk_device& device, ggml_type type = GGML_TYPE_COUNT, bool is_int = false) {
     if (device->architecture == AMD_GCN) {
         if (device->driver_id != vk::DriverId::eMesaRadv) {
+            if (device->driver_id == vk::DriverId::eAmdProprietary) {
+                if (is_int) {
+                    return false;
+                }
+                switch (type) {
+                    case GGML_TYPE_COUNT:
+                    case GGML_TYPE_Q4_K:
+                    case GGML_TYPE_Q5_K:
+                    case GGML_TYPE_Q6_K:
+                    case GGML_TYPE_Q8_0:
+                    case GGML_TYPE_F16:
+                        return true;
+                    default:
+                        return false;
+                }
+            }
             return false;
         }
         // Select types by net prefill gain on RADV/Vega 20.
@@ -2710,6 +2726,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         l_align = 128;
         m_align =  64;
         s_align =  32;
+
+        if (device->architecture == AMD_GCN && device->driver_id == vk::DriverId::eAmdProprietary) {
+            // 512-thread 128x128 tile is the best Windows Vega prefill tuning (Qwen3.5 4B Q6_K +54% over medium tile).
+            l_warptile_mmq = { 512, 128, 128, 32, 64, 32, 2, 2, 8, 1, 64 };
+            l_mmq_wg_denoms = { 128, 128, 1 };
+            l_warptile = { 256, 128, 128, 16, 64, 64, 2, 4, 4, 1, 64 };
+        }
 
         if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support) {
             // Xe1/Xe2/Xe3 with coopmat enabled - warptile performance tuning
@@ -4055,6 +4078,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         return is_rdna3_or_4 ? 4u : rows;
     };
     uint32_t rm_iq = 2 * rm_kq;
+    if (device->vendor_id == VK_VENDOR_ID_AMD && device->architecture == AMD_GCN) {
+        rm_iq = rm_kq;
+    }
 
     const bool use_subgroups = device->subgroup_arithmetic;
     // The Imagination proprietary compiler rejects the subgroup-only dequant mul_mat_vec
@@ -11868,8 +11894,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // K/V row lists often end in padding that the mask hides, so use it for them even with few rows per list.
     // With GQA every tile reads the mask opt bits of row block 0, so that block has to hold all query rows.
     bool use_mask_opt = mask && !use_sparse && (nem1 >= 32 || use_kv_rows) && (gqa_ratio == 1 || neq1 <= tuning_params.block_rows)
-                        && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16
-                        && (ctx->device->architecture != vk_device_architecture::AMD_GCN || HSK > 256 || HSV > 256);
+                        && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16;
     vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc,
                                                                    mask != nullptr, use_mask_opt, logit_softcap != 0, use_sparse, use_kv_rows, k_type_eff, v_type_eff,
                                                                    bias_bins, gqa_tok, fp8.mode != FA_FP8_NONE);
@@ -12017,9 +12042,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 #ifdef _WIN32
     amd_gcn_split_k_limit = !use_sparse && tuning_params.path == FA_SCALAR &&
                             ctx->device->driver_id == vk::DriverId::eAmdProprietary &&
-                            ctx->device->architecture == AMD_GCN && (HSK > 128 || HSV > 128) && KV >= 4096;
+                            ctx->device->architecture == AMD_GCN && (HSK > 128 || HSV > 128) && KV > 16384;
     if (amd_gcn_split_k_limit) {
-        // Bound each workgroup's serial KV scan to reduce long-running GPU work on Windows GCN.
+        // Bound each workgroup's serial KV scan for very long contexts on Windows GCN.
         split_k = std::max(split_k, CEIL_DIV(KV, 2048u));
     }
 #endif
