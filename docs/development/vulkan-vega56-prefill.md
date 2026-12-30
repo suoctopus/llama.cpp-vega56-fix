@@ -44,6 +44,20 @@ This is a 128x128x32 tile with 512 threads, `WM=64`, `WN=32`, `WMITER=2`, `TM=2`
 
 Perplexity on the same local README corpus matched baseline within 0.001% relative difference. The final code contains no environment-variable experiment switches.
 
+## Additional profiling and FA follow-up
+
+Built-in `GGML_VK_PERF_LOGGER=1` profiling of Qwen3.5 4B Q6_K pp8192 after the matmul tile change showed roughly `MUL_MAT 75%`, `FLASH_ATTN_EXT 17.6%`, `GATED_DELTA_NET 3.4%`, and under 4% for norm/GLU/elementwise; in the last KV chunk FA was about 29%. Therefore the next iteration targeted FA rather than GDN.
+
+Changes kept:
+
+- Enable `mask_opt` on Windows GCN for 256/128-wide heads (remove the GCN architecture guard), skipping mask loads/barriers on fully visible causal blocks.
+- Restrict the forced scalar FA split-K bound to `KV > 16384` instead of `KV >= 4096`; natural split-K works better up to 16K, while the bound remains for very long-context driver safety.
+- Enable the F16 matmul large tile on Windows GCN proprietary with `l_warptile = { 256, 128, 128, 16, 64, 64, 2, 4, 4, 1, 64 }`.
+
+Experiments that did not help and were reverted: FA tile variants (8/16 rows, 8/16/32 columns, d_split 8/16/32, 256/512 threads, `q_in_regs`); f16x2 packed QK dot via `ACC_F16` + `dot_product_v2`; f32 accumulation; quantized matmul `BK=16/64`.
+
+Final combined Vega 56 results: Qwen3.5 4B Q6_K pp2048 `923.5 -> 936.3 t/s`, pp4096 `872.9 -> 894.7 t/s`, pp8192 `799.0 -> 820.3-828.6 t/s`, pp16384 `688.8 -> 705.5 t/s`; k2-Horizon 4B pp4096 `599.0 -> 647.0 t/s`; nanbeige4.3 3B pp4096 `341.3 -> 367.0 t/s`; Qwen3.5 0.8B pp4096 `3877.9 -> 3954.2 t/s`; Gemma 4 E2B within noise. PPL matched baseline exactly (Qwen3.5 4B 5.7729, Gemma 4 E2B 11.3278, nanbeige4.3 3B 8.9008).
+
 ## Validation status
 
 Validated on a Radeon RX Vega with the AMD proprietary Vulkan driver. Gemma 4 E2B Q4_K, `llama-bench -fa on -b 2048 -ub 1024 -r 1 -n 0 -p 2048,4096,8192`:

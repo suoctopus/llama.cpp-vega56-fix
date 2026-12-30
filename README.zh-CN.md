@@ -118,7 +118,30 @@ l_mmq_wg_denoms = { 128, 128, 1 }
 
 即 128x128x32 tile、512 线程（8 个 wave64 warp）、`WM=64`、`WN=32`、`WMITER=2`、`TM=2`、`TN=8`。该配置沿用现有量化 matmul shader（Vega 56 没有整数点积或 cooperative matrix），但降低了每线程累加器压力和寄存器占用，提高了 wave 占用率。我们对 128x128 tile 的 128/256/512/1024 线程、128x64/64x128/128x256/256x128，以及多种 WM/WN/TM/TN 组合做了 A/B，512 线程 TM2 在 Qwen3.5 4B 上最快。该优化独立于上面的 scalar FA 调优，并且 `-fa on`、`-fa off` 都生效。
 
-### 6. 刻意保持不变的部分
+### 6. 后续调优：FA mask-opt、split-K 限制与 F16 大 tile
+
+在 matmul 优化后，使用内置 `GGML_VK_PERF_LOGGER=1` 对 Qwen3.5 4B Q6_K pp8192 做 profiling，耗时占比约为：`MUL_MAT 75%`、`FLASH_ATTN_EXT 17.6%`、`GATED_DELTA_NET 3.4%`，norm/GLU/elementwise 合计小于 4%（最后一个 KV chunk 中 FA 占比约 29%）。后续 A/B 得到三项通用 Windows GCN 改进：
+
+- **256/128 宽 GCN head 启用 `mask_opt`**：此前 GCN 条件把 mask 块跳过限制在宽度 >256 的 head；移除该条件后，完全可见的 causal block 不再加载 mask 和执行额外 barrier。
+- **放宽强制 split-K**：Windows GCN scalar FA 的 split-K 限制从 `KV >= 4096` 调整为 `KV > 16384`，16K 以内避免无谓的 split-K 合并开销，超长上下文仍保留扫描时间限制以保护驱动。
+- **F16 大 tile**：Windows AMD 专有 GCN 上为 F16 权重启用 `l_warptile = { 256, 128, 128, 16, 64, 64, 2, 4, 4, 1, 64 }`，与量化 512 线程 tile 并存。
+
+测试过的 FA tile 变体（8/16 行、8/16/32 列、d_split 8/16/32、256/512 线程、`q_in_regs`）、打包 f16x2 QK 点积（`ACC_F16` + `dot_product_v2`）以及 f32 累加均未带来提升；量化 matmul 的 `BK=16/64` 均变慢（保持 `BK=32`）。组合后的 Vega 56 实测：
+
+| 模型 / 测试 | Before | After | 变化 |
+| --- | ---: | ---: | ---: |
+| Qwen3.5 4B Q6_K pp2048 | 923.5 t/s | **936.3 t/s** | **+1.4%** |
+| Qwen3.5 4B Q6_K pp4096 | 872.9 t/s | **894.7 t/s** | **+2.5%** |
+| Qwen3.5 4B Q6_K pp8192 | 799.0 t/s | **820.3-828.6 t/s** | **+2.7-3.7%** |
+| Qwen3.5 4B Q6_K pp16384 | 688.8 t/s | **705.5 t/s** | **+2.4%** |
+| k2-Horizon 4B Q4_K_M pp4096 | 599.0 t/s | **647.0 t/s** | **+8.0%** |
+| nanbeige4.3 3B Q4_K_M pp4096 | 341.3 t/s | **367.0 t/s** | **+7.5%** |
+| Qwen3.5 0.8B Q8_0 pp4096 | 3877.9 t/s | **3954.2 t/s** | **+2.0%** |
+| Gemma 4 E2B Q4_K_XL pp4096 | 波动范围内 | 波动范围内 | 无回归 |
+
+在本地语料上，后续优化的 PPL 与基线完全一致：Qwen3.5 4B `5.7729`，Gemma 4 E2B `11.3278`，nanbeige4.3 3B `8.9008`。
+
+### 7. 刻意保持不变的部分
 
 - mask-block skip 保持上游的 shape 条件；在 GCN 上 head 不大于 256 时仍不启用。
 - 不增加按模型名分支、不回退 CPU、不改变 Linux/其他 GPU dispatch，也不在默认构建中加入调试日志。

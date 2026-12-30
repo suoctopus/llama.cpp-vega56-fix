@@ -118,7 +118,30 @@ l_mmq_wg_denoms = { 128, 128, 1 }
 
 This is a 128x128x32 tile with 512 threads (8 wave64 warps), `WM=64`, `WN=32`, `WMITER=2`, `TM=2`, `TN=8`. It keeps the existing quantized matmul shader (no integer dot or cooperative matrices on Vega 56), but uses lower per-thread accumulator pressure and higher wave occupancy. A/B sweeps over 128x128 tiles with 128/256/512/1024 threads, 128x64/64x128/128x256/256x128 tiles, and WM/WN/TM/TN layouts found the 512-thread TM2 layout fastest on Qwen3.5 4B. This optimization is separate from the scalar FA tuning above and keeps working with both `-fa on` and `-fa off`.
 
-### 6. What was intentionally left unchanged
+### 6. Follow-up tuning: FA mask-opt, split-K bound, and F16 large tile
+
+Built-in `GGML_VK_PERF_LOGGER=1` profiling on Qwen3.5 4B Q6_K pp8192 after the matmul change showed approximately: `MUL_MAT 75%`, `FLASH_ATTN_EXT 17.6%`, `GATED_DELTA_NET 3.4%`, and norm/GLU/elementwise under 4% (with FA reaching ~29% in the final KV chunk). Follow-up A/B tests produced three additional general Windows GCN improvements:
+
+- **Enable `mask_opt` for 256/128-wide GCN heads**: the previous GCN guard restricted mask block skipping to >256-wide heads; removing that guard avoids mask loads and barriers on fully visible causal blocks.
+- **Relax forced split-K**: the Windows GCN scalar FA split-K bound now applies only when `KV > 16384` instead of `KV >= 4096`, avoiding split-K resolve overhead up to 16K context while still bounding very long scans for driver safety.
+- **F16 large matmul tile**: `l_warptile = { 256, 128, 128, 16, 64, 64, 2, 4, 4, 1, 64 }` is enabled for F16 weights on Windows AMD proprietary GCN alongside the quantized 512-thread tile.
+
+FA tile variants (8/16 rows, 8/16/32 columns, d_split 8/16/32, 256/512 threads, `q_in_regs`), packed f16x2 QK dot (`ACC_F16` + `dot_product_v2`) and f32 accumulation were tested and did not improve speed; quantized matmul `BK=16/64` regressed (`BK=32` remains best). Combined results on the Vega 56:
+
+| Model / test | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| Qwen3.5 4B Q6_K pp2048 | 923.5 t/s | **936.3 t/s** | **+1.4%** |
+| Qwen3.5 4B Q6_K pp4096 | 872.9 t/s | **894.7 t/s** | **+2.5%** |
+| Qwen3.5 4B Q6_K pp8192 | 799.0 t/s | **820.3-828.6 t/s** | **+2.7-3.7%** |
+| Qwen3.5 4B Q6_K pp16384 | 688.8 t/s | **705.5 t/s** | **+2.4%** |
+| k2-Horizon 4B Q4_K_M pp4096 | 599.0 t/s | **647.0 t/s** | **+8.0%** |
+| nanbeige4.3 3B Q4_K_M pp4096 | 341.3 t/s | **367.0 t/s** | **+7.5%** |
+| Qwen3.5 0.8B Q8_0 pp4096 | 3877.9 t/s | **3954.2 t/s** | **+2.0%** |
+| Gemma 4 E2B Q4_K_XL pp4096 | within noise | within noise | no regression |
+
+Perplexity after the follow-up matched baseline exactly on the local corpus: Qwen3.5 4B `5.7729`, Gemma 4 E2B `11.3278`, nanbeige4.3 3B `8.9008`.
+
+### 7. What was intentionally left unchanged
 
 - Mask-block skip retains upstream shape checks; on GCN it remains disabled for heads up to 256.
 - No model-specific branches, no fallback to CPU, no changes to Linux/other-GPU dispatch, and no debug logging added to the default build.
