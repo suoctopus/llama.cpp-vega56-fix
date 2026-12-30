@@ -19,7 +19,7 @@ This repository is a focused fix derived from the official [ggml-org/llama.cpp](
 
 The default and maintenance branch is `fix/vulkan-gcn-fa-prefill`. The branch name reflects the scope: a general Windows Vulkan GCN Flash Attention prefill fix covering 128-, 256-, and 512-wide heads. All ongoing development happens on this branch. The repository keeps only this branch and `master`.
 
-The guiding rule for this fork is **minimal diff against `master`**: all non-prefill code stays aligned with upstream. The only code difference against `master` is the Windows AMD proprietary Vulkan GCN scalar Flash Attention prefill tuning in:
+The guiding rule for this fork is **minimal diff against `master`**: all non-prefill code stays aligned with upstream. The only code difference against `master` is the Windows AMD proprietary Vulkan GCN prefill performance tuning in:
 
 - `ggml/src/ggml-vulkan/ggml-vulkan.cpp`
 - `ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp`
@@ -105,7 +105,20 @@ For scalar F16 attention with exactly 256-wide or 512-wide heads on Windows AMD 
 
 The 128-wide path does not use this U2 variant; its gain comes from the 16-row staged tile and split-K scheduling.
 
-### 5. What was intentionally left unchanged
+### 5. Windows GCN quantized matmul large tile
+
+After the Flash Attention fix made FA on/off performance close, the remaining Qwen3.5 4B prefill bottleneck was quantized matmul. On Windows AMD proprietary GCN, `ggml_vk_amd_large_tile_supported()` previously allowed large tiles only for GCN under RADV, so Windows used only the medium 64x64 tile for Q4_K/Q5_K/Q6_K/Q8_0 prefill GEMMs.
+
+The fix enables the large quantized matmul tile for these types on Windows AMD proprietary GCN and selects: 
+
+```text
+l_warptile_mmq = { 512, 128, 128, 32, 64, 32, 2, 2, 8, 1, 64 }
+l_mmq_wg_denoms = { 128, 128, 1 }
+```
+
+This is a 128x128x32 tile with 512 threads (8 wave64 warps), `WM=64`, `WN=32`, `WMITER=2`, `TM=2`, `TN=8`. It keeps the existing quantized matmul shader (no integer dot or cooperative matrices on Vega 56), but uses lower per-thread accumulator pressure and higher wave occupancy. A/B sweeps over 128x128 tiles with 128/256/512/1024 threads, 128x64/64x128/128x256/256x128 tiles, and WM/WN/TM/TN layouts found the 512-thread TM2 layout fastest on Qwen3.5 4B. This optimization is separate from the scalar FA tuning above and keeps working with both `-fa on` and `-fa off`.
+
+### 6. What was intentionally left unchanged
 
 - Mask-block skip retains upstream shape checks; on GCN it remains disabled for heads up to 256.
 - No model-specific branches, no fallback to CPU, no changes to Linux/other-GPU dispatch, and no debug logging added to the default build.
@@ -161,6 +174,23 @@ The 128-wide fix improves 8192-token prefill by roughly 41% and 43% respectively
 
 - Gemma 4 E2B f16 FA-on pp8192 on `ba2f625`: `2259.73 t/s` (previously `2273.37`).
 - Qwen3.5 4B q8_0 pp8192/pp16384 on `ba2f625`: `518.97 / 470.46 t/s` (previously `518.99 / 471.98`).
+
+### Quantized matmul large-tile A/B
+
+Measured on the same Vega 56 with `-fa on -ub 1024`; before means the medium-tile fallback disabled, after is the 512-thread TM2 large tile:
+
+| Model / test | Before | After | Gain |
+| --- | ---: | ---: | ---: |
+| Qwen3.5 4B Q6_K pp2048 | 553.69 t/s | **928.33 t/s** | **+67.7%** |
+| Qwen3.5 4B Q6_K pp4096 | 538.57 t/s | **879.68 t/s** | **+63.3%** |
+| Qwen3.5 4B Q6_K pp8192 | 511.42 t/s | **805.16 t/s** | **+57.4%** |
+| Qwen3.5 4B Q4_K_XL pp8192 | 516.76 t/s | **820.72 t/s** | **+58.8%** |
+| Gemma 4 E2B Q4_K_XL pp4096 | 2498.57 t/s | **3870.18 t/s** | **+54.9%** |
+| Qwen3.5 0.8B Q8_0 pp4096 | 3109.55 t/s | **3928.38 t/s** | **+26.3%** |
+| k2-Horizon 4B Q4_K_M pp4096 | 404.35 t/s | **609.39 t/s** | **+50.7%** |
+| nanbeige4.3 3B Q4_K_M pp4096 | 236.69 t/s | **346.41 t/s** | **+46.4%** |
+
+Using `-ub 2048` gave no additional gain over `-ub 1024` once the 512-thread tile was active (`806.95` vs `805.16 t/s` on Qwen3.5 4B Q6_K pp8192). Perplexity checks against the baseline remained effectively identical (relative difference under 0.001%).
 
 ### Quality / perplexity
 

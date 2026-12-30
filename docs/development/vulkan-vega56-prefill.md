@@ -18,7 +18,31 @@ Mask-block skip has additional shape constraints and may remain off for the prun
 
 ## Scope of the fix
 
-The fix keeps `GGML_OP_FLASH_ATTN_EXT` on Vulkan and changes the Windows F16 vector-load workaround and scalar tile sizing for Windows with AMD's proprietary GCN driver and large head dimensions. It does not fall back to CPU. GCN 512-wide heads use the 4-row staging tuning, and 256-wide and 128-wide heads use the 16-row / 8-subgroup staging tuning only when shared memory and workgroup limits fit; otherwise the previous tuning is kept. Other architectures and drivers keep their existing behavior. Temporary environment overrides and debug switches from the experiments were removed.
+The fix keeps `GGML_OP_FLASH_ATTN_EXT` on Vulkan and changes the Windows F16 vector-load workaround, scalar tile sizing, bounded split-K scheduling, and quantized matmul large-tile selection for Windows with AMD's proprietary GCN driver. It does not fall back to CPU. GCN 512-wide heads use the 4-row staging tuning, and 256-wide and 128-wide heads use the 16-row / 8-subgroup staging tuning only when shared memory and workgroup limits fit; otherwise the previous tuning is kept. Other architectures and drivers keep their existing behavior. Temporary environment overrides and debug switches from the experiments were removed.
+
+## Quantized matmul large-tile follow-up
+
+After the FA fix made FA on/off performance close, Qwen3.5 4B prefill was still dominated by quantized GEMM. On Windows AMD proprietary GCN, `ggml_vk_amd_large_tile_supported()` previously enabled large tiles only for GCN under RADV; Windows therefore used only the medium 64x64 tile for Q4_K/Q5_K/Q6_K/Q8_0. The final configuration enables the large tile for those types on Windows AMD proprietary GCN with:
+
+```text
+l_warptile_mmq = { 512, 128, 128, 32, 64, 32, 2, 2, 8, 1, 64 }
+l_mmq_wg_denoms = { 128, 128, 1 }
+```
+
+This is a 128x128x32 tile with 512 threads, `WM=64`, `WN=32`, `WMITER=2`, `TM=2`, `TN=8`. Tested alternatives included 128x128 tiles with 128/256/512/1024 threads, rectangular 128x64/64x128/128x256/256x128 tiles, and WM/WN/TM/TN variants; the 512-thread TM2 layout was fastest and did not need the `-ub 2048` adjustment (Qwen3.5 4B Q6_K pp8192: `805.16 t/s` at ub1024 vs `806.95 t/s` at ub2048).
+
+| Model / test | Before | After | Gain |
+| --- | ---: | ---: | ---: |
+| Qwen3.5 4B Q6_K pp2048 | 553.69 | 928.33 | +67.7% |
+| Qwen3.5 4B Q6_K pp4096 | 538.57 | 879.68 | +63.3% |
+| Qwen3.5 4B Q6_K pp8192 | 511.42 | 805.16 | +57.4% |
+| Qwen3.5 4B Q4_K_XL pp8192 | 516.76 | 820.72 | +58.8% |
+| Gemma 4 E2B Q4_K_XL pp4096 | 2498.57 | 3870.18 | +54.9% |
+| Qwen3.5 0.8B Q8_0 pp4096 | 3109.55 | 3928.38 | +26.3% |
+| k2-Horizon 4B Q4_K_M pp4096 | 404.35 | 609.39 | +50.7% |
+| nanbeige4.3 3B Q4_K_M pp4096 | 236.69 | 346.41 | +46.4% |
+
+Perplexity on the same local README corpus matched baseline within 0.001% relative difference. The final code contains no environment-variable experiment switches.
 
 ## Validation status
 

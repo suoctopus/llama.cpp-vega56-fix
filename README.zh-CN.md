@@ -19,7 +19,7 @@
 
 默认分支和主要维护分支为 `fix/vulkan-gcn-fa-prefill`。分支名直接体现范围：这是一个覆盖 128、256、512 宽 head 的通用 Windows Vulkan GCN Flash Attention 预填充修复。后续开发都在该分支内进行，仓库中只保留这个分支和 `master`。
 
-本分支遵循**相对 `master` 最小化差异**的原则：所有与预填充性能无关的代码都保持与上游一致。相对 `master` 的代码差异仅限以下三个文件中的 Windows AMD 专有 Vulkan GCN scalar Flash Attention 预填充调优：
+本分支遵循**相对 `master` 最小化差异**的原则：所有与预填充性能无关的代码都保持与上游一致。相对 `master` 的代码差异仅限以下三个文件中的 Windows AMD 专有 Vulkan GCN 预填充性能调优：
 
 - `ggml/src/ggml-vulkan/ggml-vulkan.cpp`
 - `ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp`
@@ -105,7 +105,20 @@ Windows GCN 上 scalar shader 存在以下问题：
 
 128 宽路径不使用这个 U2 variant；它的提升来自 16 行 staging tile 和 split-K 调度。
 
-### 5. 刻意保持不变的部分
+### 5. Windows GCN 量化 matmul 大 tile
+
+FA 修复使 FA on/off 速度接近之后，Qwen3.5 4B 预填充的剩余瓶颈在量化矩阵乘法。此前 Windows AMD 专有 GCN 下，`ggml_vk_amd_large_tile_supported()` 只对 GCN 的 RADV 驱动开启大 tile，导致 Windows 上 Q4_K/Q5_K/Q6_K/Q8_0 预填充 GEMM 只能使用 64x64 中等 tile。
+
+本修复在 Windows AMD 专有 GCN 上为这些量化类型开启大 tile，并采用：
+
+```text
+l_warptile_mmq = { 512, 128, 128, 32, 64, 32, 2, 2, 8, 1, 64 }
+l_mmq_wg_denoms = { 128, 128, 1 }
+```
+
+即 128x128x32 tile、512 线程（8 个 wave64 warp）、`WM=64`、`WN=32`、`WMITER=2`、`TM=2`、`TN=8`。该配置沿用现有量化 matmul shader（Vega 56 没有整数点积或 cooperative matrix），但降低了每线程累加器压力和寄存器占用，提高了 wave 占用率。我们对 128x128 tile 的 128/256/512/1024 线程、128x64/64x128/128x256/256x128，以及多种 WM/WN/TM/TN 组合做了 A/B，512 线程 TM2 在 Qwen3.5 4B 上最快。该优化独立于上面的 scalar FA 调优，并且 `-fa on`、`-fa off` 都生效。
+
+### 6. 刻意保持不变的部分
 
 - mask-block skip 保持上游的 shape 条件；在 GCN 上 head 不大于 256 时仍不启用。
 - 不增加按模型名分支、不回退 CPU、不改变 Linux/其他 GPU dispatch，也不在默认构建中加入调试日志。
@@ -161,6 +174,23 @@ Qwen3.5 4B 在 20K token 的长上下文预填充提升约 18%，并接近 FA of
 
 - Gemma 4 E2B f16 FA-on pp8192 在 `ba2f625` 上为 `2259.73 t/s`（之前 `2273.37`）。
 - Qwen3.5 4B q8_0 pp8192/pp16384 在 `ba2f625` 上为 `518.97 / 470.46 t/s`（之前 `518.99 / 471.98`）。
+
+### 量化 matmul 大 tile A/B
+
+同一 Vega 56 上使用 `-fa on -ub 1024` 测得；Before 表示关闭大 tile 的中等 tile 基线，After 为 512 线程 TM2 大 tile：
+
+| 模型 / 测试 | Before | After | 提升 |
+| --- | ---: | ---: | ---: |
+| Qwen3.5 4B Q6_K pp2048 | 553.69 t/s | **928.33 t/s** | **+67.7%** |
+| Qwen3.5 4B Q6_K pp4096 | 538.57 t/s | **879.68 t/s** | **+63.3%** |
+| Qwen3.5 4B Q6_K pp8192 | 511.42 t/s | **805.16 t/s** | **+57.4%** |
+| Qwen3.5 4B Q4_K_XL pp8192 | 516.76 t/s | **820.72 t/s** | **+58.8%** |
+| Gemma 4 E2B Q4_K_XL pp4096 | 2498.57 t/s | **3870.18 t/s** | **+54.9%** |
+| Qwen3.5 0.8B Q8_0 pp4096 | 3109.55 t/s | **3928.38 t/s** | **+26.3%** |
+| k2-Horizon 4B Q4_K_M pp4096 | 404.35 t/s | **609.39 t/s** | **+50.7%** |
+| nanbeige4.3 3B Q4_K_M pp4096 | 236.69 t/s | **346.41 t/s** | **+46.4%** |
+
+启用 512 线程 tile 后，`-ub 2048` 相比 `-ub 1024` 没有额外提升（Qwen3.5 4B Q6_K pp8192 为 `806.95` 对 `805.16 t/s`）。相对基线的 PPL 检查结果基本一致（相对差异小于 0.001%）。
 
 ### 质量 / 困惑度（PPL）
 
