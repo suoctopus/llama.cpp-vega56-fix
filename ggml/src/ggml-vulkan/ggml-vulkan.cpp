@@ -2362,7 +2362,7 @@ static bool ggml_vk_amd_large_tile_supported(const vk_device& device, ggml_type 
     if (device->architecture == AMD_GCN) {
         if (device->driver_id != vk::DriverId::eMesaRadv) {
             const char * gcn_tile = getenv("GGML_VK_GCN_MM_TILE");
-            if (device->driver_id == vk::DriverId::eAmdProprietary && gcn_tile && strcmp(gcn_tile, "0") != 0) {
+            if (device->driver_id == vk::DriverId::eAmdProprietary && (!gcn_tile || strcmp(gcn_tile, "0") != 0)) {
                 if (is_int) {
                     return false;
                 }
@@ -2760,6 +2760,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
         if (device->architecture == AMD_GCN && device->driver_id == vk::DriverId::eAmdProprietary) {
             const char * gcn_tile = getenv("GGML_VK_GCN_MM_TILE");
+            if (!gcn_tile || strcmp(gcn_tile, "0") != 0) {
+                l_warptile_mmq = { 512, 128, 128, 32, 64, 32, 2, 2, 8, 1, 64 };
+                l_mmq_wg_denoms = { 128, 128, 1 };
+            }
             if (gcn_tile) {
                 if (strcmp(gcn_tile, "l256") == 0) {
                     l_warptile_mmq = { 256, 128, 128, 32, 64, 64, 2, 4, 4, 1, 64 };
@@ -2821,6 +2825,27 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 } else if (strcmp(gcn_tile, "l512_128x256") == 0) {
                     l_warptile_mmq = { 512, 128, 256, 32, 64, 64, 2, 4, 4, 1, 64 };
                     l_mmq_wg_denoms = { 128, 256, 1 };
+                } else if (strcmp(gcn_tile, "l512_tm2_wm32wn64") == 0) {
+                    l_warptile_mmq = { 512, 128, 128, 32, 32, 64, 2, 2, 8, 1, 64 };
+                    l_mmq_wg_denoms = { 128, 128, 1 };
+                } else if (strcmp(gcn_tile, "l512_tm2_w1") == 0) {
+                    l_warptile_mmq = { 512, 128, 128, 32, 64, 32, 1, 2, 8, 1, 64 };
+                    l_mmq_wg_denoms = { 128, 128, 1 };
+                } else if (strcmp(gcn_tile, "l512_tm4_wm32wn64") == 0) {
+                    l_warptile_mmq = { 512, 128, 128, 32, 32, 64, 1, 4, 8, 1, 64 };
+                    l_mmq_wg_denoms = { 128, 128, 1 };
+                } else if (strcmp(gcn_tile, "l512_tm4_w1") == 0) {
+                    l_warptile_mmq = { 512, 128, 128, 32, 64, 32, 1, 4, 8, 1, 64 };
+                    l_mmq_wg_denoms = { 128, 128, 1 };
+                } else if (strcmp(gcn_tile, "l512_tm2_tn4") == 0) {
+                    l_warptile_mmq = { 512, 128, 128, 32, 64, 32, 2, 2, 4, 1, 64 };
+                    l_mmq_wg_denoms = { 128, 128, 1 };
+                } else if (strcmp(gcn_tile, "l512_tm2_tn16") == 0) {
+                    l_warptile_mmq = { 512, 128, 128, 32, 64, 32, 1, 2, 16, 1, 64 };
+                    l_mmq_wg_denoms = { 128, 128, 1 };
+                } else if (strcmp(gcn_tile, "l1024_tm2") == 0) {
+                    l_warptile_mmq = { 1024, 128, 128, 32, 32, 32, 1, 2, 8, 1, 64 };
+                    l_mmq_wg_denoms = { 128, 128, 1 };
                 }
             }
         }
