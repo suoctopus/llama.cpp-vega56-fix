@@ -1,4 +1,4 @@
-name: build-win-prism
+name: build-win-prism-vulkan-gcn-fa-prefill
 
 on:
   workflow_dispatch:
@@ -9,10 +9,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Checkout prism
+      - name: Checkout prism/vulkan-gcn-fa-prefill
         uses: actions/checkout@v4
         with:
-          ref: prism
+          ref: prism/vulkan-gcn-fa-prefill
           fetch-depth: 1
 
       - name: Show commit and verify patch
@@ -58,8 +58,8 @@ jobs:
         run: |
           $sourceSha = (git rev-parse --short=12 HEAD).Trim()
           $sourceCommit = (git rev-parse HEAD).Trim()
-          $sourceBranch = "prism"
-          $tag = "prism-$sourceSha-run${env:GITHUB_RUN_NUMBER}-attempt${env:GITHUB_RUN_ATTEMPT}"
+          $sourceBranch = "prism/vulkan-gcn-fa-prefill"
+          $tag = "prism-vulkan-gcn-fa-prefill-$sourceSha-run${env:GITHUB_RUN_NUMBER}-attempt${env:GITHUB_RUN_ATTEMPT}"
           $archive = "llama-win-vulkan-fa-prism-$sourceSha.zip"
           Compress-Archive -Path "build/bin/Release/*" -DestinationPath $archive -CompressionLevel Optimal
           "source_sha=$sourceSha" >> $env:GITHUB_OUTPUT
