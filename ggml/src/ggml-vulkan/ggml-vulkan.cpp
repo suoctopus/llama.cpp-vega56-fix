@@ -2794,6 +2794,33 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 } else if (strcmp(gcn_tile, "l512") == 0) {
                     l_warptile_mmq = { 512, 128, 128, 32, 64, 32, 2, 4, 4, 1, 64 };
                     l_mmq_wg_denoms = { 128, 128, 1 };
+                } else if (strcmp(gcn_tile, "l512_w1") == 0) {
+                    l_warptile_mmq = { 512, 128, 128, 32, 64, 32, 1, 4, 4, 1, 64 };
+                    l_mmq_wg_denoms = { 128, 128, 1 };
+                } else if (strcmp(gcn_tile, "l512_wm128wn16") == 0) {
+                    l_warptile_mmq = { 512, 128, 128, 32, 128, 16, 2, 4, 4, 1, 64 };
+                    l_mmq_wg_denoms = { 128, 128, 1 };
+                } else if (strcmp(gcn_tile, "l512_wm32wn64") == 0) {
+                    l_warptile_mmq = { 512, 128, 128, 32, 32, 64, 2, 4, 4, 1, 64 };
+                    l_mmq_wg_denoms = { 128, 128, 1 };
+                } else if (strcmp(gcn_tile, "l512_tm2") == 0) {
+                    l_warptile_mmq = { 512, 128, 128, 32, 64, 32, 2, 2, 8, 1, 64 };
+                    l_mmq_wg_denoms = { 128, 128, 1 };
+                } else if (strcmp(gcn_tile, "l512_tm8") == 0) {
+                    l_warptile_mmq = { 512, 128, 128, 32, 64, 32, 2, 8, 2, 1, 64 };
+                    l_mmq_wg_denoms = { 128, 128, 1 };
+                } else if (strcmp(gcn_tile, "l1024") == 0) {
+                    l_warptile_mmq = { 1024, 128, 128, 32, 32, 32, 1, 4, 4, 1, 64 };
+                    l_mmq_wg_denoms = { 128, 128, 1 };
+                } else if (strcmp(gcn_tile, "l512_256x128") == 0) {
+                    l_warptile_mmq = { 512, 256, 128, 32, 64, 64, 2, 4, 4, 1, 64 };
+                    l_mmq_wg_denoms = { 256, 128, 1 };
+                } else if (strcmp(gcn_tile, "l1024_256x128") == 0) {
+                    l_warptile_mmq = { 1024, 256, 128, 32, 64, 32, 2, 4, 4, 1, 64 };
+                    l_mmq_wg_denoms = { 256, 128, 1 };
+                } else if (strcmp(gcn_tile, "l512_128x256") == 0) {
+                    l_warptile_mmq = { 512, 128, 256, 32, 64, 64, 2, 4, 4, 1, 64 };
+                    l_mmq_wg_denoms = { 128, 256, 1 };
                 }
             }
         }
