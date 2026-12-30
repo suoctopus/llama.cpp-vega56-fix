@@ -70,7 +70,7 @@ Kept changes:
 
 Rejected: large workgroups, other row counts, quantized q8_0 KV cache (slower at 20K), model-side lm_head re-quantization, norm/CPY/GLU fusion.
 
-Qwen3.5 4B Q4_K_XL `tg128`: `55.7 -> 57.8 t/s` (+3.7%). Other models: Gemma 4 E2B `72.6 -> 72.9`, Qwen3.5 0.8B `126.9 -> 128.0`, k2-Horizon `59.2 -> 61.3`, nanbeige4.3 `42.8 -> 43.0 t/s`. Batch-1 PPL matched baseline (`5.0951`).
+Qwen3.5 4B Q4_K_XL `tg128/tg256`: `55.7-56.2 -> 57.7-57.8 t/s` (+2.7~3.7%). Other models: Gemma 4 E2B `72.6 -> 72.9`, Qwen3.5 0.8B `126.9 -> 128.0`, k2-Horizon `59.2 -> 61.3`, nanbeige4.3 `42.8 -> 43.0 t/s`. Batch-1 PPL matched baseline (`5.0951`).
 
 ## Validation status
 

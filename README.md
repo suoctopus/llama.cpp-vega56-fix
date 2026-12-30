@@ -157,7 +157,7 @@ Decode results on the Vega 56:
 
 | Model / test | Before | After | Change |
 | --- | ---: | ---: | ---: |
-| Qwen3.5 4B Q4_K_XL tg128 | 55.7 t/s | **57.8 t/s** | **+3.7%** |
+| Qwen3.5 4B Q4_K_XL tg128/tg256 | 55.7-56.2 t/s | **57.7-57.8 t/s** | **+2.7~3.7%** |
 | Gemma 4 E2B Q4_K_XL tg128 | 72.6 t/s | 72.9 t/s | neutral |
 | Qwen3.5 0.8B Q8_0 tg128 | 126.9 t/s | 128.0 t/s | +0.9% |
 | k2-Horizon 4B Q4_K_M tg128 | 59.2 t/s | 61.3 t/s | +3.5% |
