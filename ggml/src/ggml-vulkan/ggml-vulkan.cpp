@@ -4145,6 +4145,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         rm_stdq = 2;
         rm_stdq_int = 2;
     }
+    if (const char * gcn_mmv_rk = getenv("GGML_VK_GCN_MMV_RK")) {
+        rm_kq = (uint32_t)atoi(gcn_mmv_rk);
+    }
+    if (const char * gcn_mmv_rs = getenv("GGML_VK_GCN_MMV_RS")) {
+        rm_stdq = (uint32_t)atoi(gcn_mmv_rs);
+    }
     const bool is_rdna3_or_4 = device->vendor_id == VK_VENDOR_ID_AMD && (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4);
     // RDNA3/4 and NVIDIA except pre-Turing: use 4 rows for MUL_MAT_ID MMVQ.
     auto const &rm_id = [&](uint32_t rows) {
@@ -4155,6 +4161,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         return is_rdna3_or_4 ? 4u : rows;
     };
     uint32_t rm_iq = 2 * rm_kq;
+    if (const char * gcn_mmv_ri = getenv("GGML_VK_GCN_MMV_RI")) {
+        rm_iq = (uint32_t)atoi(gcn_mmv_ri);
+    }
     // AMD GCN: q8_0 is faster with more rows when there is more than one column
     const bool is_gcn = device->vendor_id == VK_VENDOR_ID_AMD && device->architecture == AMD_GCN;
     auto const &rm_q8_0 = [&](uint32_t i) { return is_gcn && i > 0 ? 2 * rm_stdq : rm_stdq; };
@@ -7548,6 +7557,9 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
         if (large) {
             dmmv_wg = DMMV_WG_SIZE_LARGE;
         }
+    }
+    if (getenv("GGML_VK_GCN_MMV_LARGE") != nullptr) {
+        dmmv_wg = DMMV_WG_SIZE_LARGE;
     }
 
     const size_t dst_idx = d_type == GGML_TYPE_BF16;
