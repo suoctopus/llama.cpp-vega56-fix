@@ -1489,6 +1489,31 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
             result.shmem_staging = 1;
             result.workgroup_size = result.subgroup_size * 8;
 
+            const char * gcn_fa_tune = getenv("GGML_VK_GCN_FA_TUNE");
+            if (gcn_fa_tune) {
+                if (strcmp(gcn_fa_tune, "r8") == 0) {
+                    result.block_rows = 8; result.block_cols = 32; result.row_split = 4; result.d_split = 16; result.workgroup_size = result.subgroup_size * 4;
+                } else if (strcmp(gcn_fa_tune, "r8bc16") == 0) {
+                    result.block_rows = 8; result.block_cols = 16; result.row_split = 4; result.d_split = 16; result.workgroup_size = result.subgroup_size * 4;
+                } else if (strcmp(gcn_fa_tune, "r16bc16") == 0) {
+                    result.block_rows = 16; result.block_cols = 16; result.row_split = 8; result.d_split = 16; result.workgroup_size = result.subgroup_size * 8;
+                } else if (strcmp(gcn_fa_tune, "r16bc8") == 0) {
+                    result.block_rows = 16; result.block_cols = 8; result.row_split = 8; result.d_split = 16; result.workgroup_size = result.subgroup_size * 8;
+                } else if (strcmp(gcn_fa_tune, "r16d8") == 0) {
+                    result.block_rows = 16; result.block_cols = 32; result.row_split = 8; result.d_split = 8; result.workgroup_size = result.subgroup_size * 8;
+                } else if (strcmp(gcn_fa_tune, "r16d32") == 0) {
+                    result.block_rows = 16; result.block_cols = 32; result.row_split = 8; result.d_split = 32; result.workgroup_size = result.subgroup_size * 8;
+                } else if (strcmp(gcn_fa_tune, "r16wg256") == 0) {
+                    result.block_rows = 16; result.block_cols = 32; result.row_split = 4; result.d_split = 16; result.workgroup_size = result.subgroup_size * 4;
+                } else if (strcmp(gcn_fa_tune, "r16bc16wg256") == 0) {
+                    result.block_rows = 16; result.block_cols = 16; result.row_split = 4; result.d_split = 16; result.workgroup_size = result.subgroup_size * 4;
+                } else if (strcmp(gcn_fa_tune, "qreg") == 0) {
+                    result.q_in_regs = true;
+                } else if (strcmp(gcn_fa_tune, "r16bc16qreg") == 0) {
+                    result.block_cols = 16; result.q_in_regs = true;
+                }
+            }
+
             const bool valid = (hsk % 64 == 0) && (hsv % 64 == 0) &&
                                result.workgroup_size <= device->properties.limits.maxComputeWorkGroupInvocations &&
                                result.workgroup_size <= device->properties.limits.maxComputeWorkGroupSize[0] &&
@@ -11863,7 +11888,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // With GQA every tile reads the mask opt bits of row block 0, so that block has to hold all query rows.
     bool use_mask_opt = mask && !use_sparse && (nem1 >= 32 || use_kv_rows) && (gqa_ratio == 1 || neq1 <= tuning_params.block_rows)
                         && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16
-                        && (ctx->device->architecture != vk_device_architecture::AMD_GCN || HSK > 256 || HSV > 256);
+                        && (ctx->device->architecture != vk_device_architecture::AMD_GCN || HSK > 256 || HSV > 256 || getenv("GGML_VK_GCN_FA_MASK_OPT") != nullptr);
     vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc,
                                                                    mask != nullptr, use_mask_opt, logit_softcap != 0, use_sparse, use_kv_rows, k_type_eff, v_type_eff,
                                                                    bias_bins, gqa_tok, fp8.mode != FA_FP8_NONE);
@@ -12007,7 +12032,11 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                             ctx->device->architecture == AMD_GCN && (HSK > 128 || HSV > 128) && KV >= 4096;
     if (amd_gcn_split_k_limit) {
         // Bound each workgroup's serial KV scan to reduce long-running GPU work on Windows GCN.
-        split_k = std::max(split_k, CEIL_DIV(KV, 2048u));
+        const char * split_kv_env = getenv("GGML_VK_GCN_FA_SPLIT_KV");
+        const uint32_t split_kv_step = split_kv_env ? (uint32_t)std::strtoul(split_kv_env, nullptr, 10) : 2048u;
+        if (split_kv_step > 0) {
+            split_k = std::max(split_k, CEIL_DIV(KV, split_kv_step));
+        }
     }
 #endif
 
