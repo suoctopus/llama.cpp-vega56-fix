@@ -2397,6 +2397,8 @@ static bool ggml_vk_amd_large_tile_supported(const vk_device& device, ggml_type 
                     case GGML_TYPE_Q6_K:
                     case GGML_TYPE_Q8_0:
                         return true;
+                    case GGML_TYPE_F16:
+                        return getenv("GGML_VK_GCN_MM_F16") != nullptr;
                     default:
                         return false;
                 }
@@ -2786,6 +2788,22 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             // 512-thread 128x128 tile is the best Windows Vega prefill tuning (Qwen3.5 4B Q6_K +54% over medium tile).
             l_warptile_mmq = { 512, 128, 128, 32, 64, 32, 2, 2, 8, 1, 64 };
             l_mmq_wg_denoms = { 128, 128, 1 };
+            const char * f16_tile = getenv("GGML_VK_GCN_MM_F16");
+            if (f16_tile) {
+                if (strcmp(f16_tile, "l512") == 0) {
+                    l_warptile = { 512, 128, 128, 16, 64, 32, 2, 2, 8, 1, 64 };
+                } else if (strcmp(f16_tile, "l512_tm4") == 0) {
+                    l_warptile = { 512, 128, 128, 16, 64, 32, 2, 4, 4, 1, 64 };
+                } else if (strcmp(f16_tile, "l256") == 0) {
+                    l_warptile = { 256, 128, 128, 16, 64, 64, 2, 4, 4, 1, 64 };
+                } else if (strcmp(f16_tile, "l256_tm2") == 0) {
+                    l_warptile = { 256, 128, 128, 16, 64, 64, 2, 2, 8, 1, 64 };
+                }
+            }
+            const char * mmq_bk = getenv("GGML_VK_GCN_MM_BK");
+            if (mmq_bk) {
+                l_warptile_mmq[3] = (uint32_t)atoi(mmq_bk);
+            }
         }
 
         if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support) {
@@ -11557,8 +11575,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     uint32_t workgroups_y = (uint32_t)neq2;
     uint32_t workgroups_z = (uint32_t)neq3;
 
-    const bool f32acc = !ctx->device->fp16 || !ggml_vk_prec_allows_f16acc(ggml_prec_get_acc(dst)) || k->type == GGML_TYPE_BF16 ||
-                        getenv("GGML_VK_GCN_FA_F32ACC") != nullptr;
+    const bool f32acc = !ctx->device->fp16 || !ggml_vk_prec_allows_f16acc(ggml_prec_get_acc(dst)) || k->type == GGML_TYPE_BF16;
 
     // dequant K/V once into an f16 scratch, reordered KV layout so FA can read without a stride
     auto is_dense_kv_cache = [](const ggml_tensor * t) {

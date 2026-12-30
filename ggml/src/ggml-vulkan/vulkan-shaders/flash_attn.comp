@@ -415,16 +415,8 @@ void main() {
                         K_Tf = fa_load_k4(k_offset / 4 + kcol * k_stride / 4 + d * D_split + d_tid);
                     }
                     K_Tf = kv_active ? K_Tf : FLOAT_TYPEV4(0);
-                    if (rows_per_thread % 2 == 0) {
-                        [[unroll]] for (uint32_t r = 0; r < rows_per_thread; r += 2) {
-                            ACC_TYPEV2 accv = dot_product_v2(Q_cache[r], Q_cache[r + 1], K_Tf, ACC_TYPEV2(Sf[r][c], Sf[r + 1][c]));
-                            Sf[r][c] = accv.x;
-                            Sf[r + 1][c] = accv.y;
-                        }
-                    } else {
-                        [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
-                            Sf[r][c] = dot_product(Q_cache[r], K_Tf, Sf[r][c]);
-                        }
+                    [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+                        Sf[r][c] = dot_product(Q_cache[r], K_Tf, Sf[r][c]);
                     }
                 }
             }
@@ -449,19 +441,9 @@ void main() {
                         K_Tf = fa_load_k4(k_offset / 4 + kcol * k_stride / 4 + d * D_split + d_tid);
                     }
                     K_Tf = kv_active ? K_Tf : FLOAT_TYPEV4(0);
-                    if (rows_per_thread % 2 == 0) {
-                        [[unroll]] for (uint32_t r = 0; r < rows_per_thread; r += 2) {
-                            FLOAT_TYPEV4 qv0 = Q_REG_CACHE ? Q_reg[r][d] : Qf[tile_row(r) * qf_stride + d * D_split + d_tid];
-                            FLOAT_TYPEV4 qv1 = Q_REG_CACHE ? Q_reg[r + 1][d] : Qf[tile_row(r + 1) * qf_stride + d * D_split + d_tid];
-                            ACC_TYPEV2 accv = dot_product_v2(qv0, qv1, K_Tf, ACC_TYPEV2(Sf[r][c], Sf[r + 1][c]));
-                            Sf[r][c] = accv.x;
-                            Sf[r + 1][c] = accv.y;
-                        }
-                    } else {
-                        [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
-                            FLOAT_TYPEV4 qv = Q_REG_CACHE ? Q_reg[r][d] : Qf[tile_row(r) * qf_stride + d * D_split + d_tid];
-                            Sf[r][c] = dot_product(qv, K_Tf, Sf[r][c]);
-                        }
+                    [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+                        FLOAT_TYPEV4 qv = Q_REG_CACHE ? Q_reg[r][d] : Qf[tile_row(r) * qf_stride + d * D_split + d_tid];
+                        Sf[r][c] = dot_product(qv, K_Tf, Sf[r][c]);
                     }
                 }
             }
