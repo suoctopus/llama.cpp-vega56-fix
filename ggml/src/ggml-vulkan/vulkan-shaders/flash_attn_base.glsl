@@ -25,6 +25,8 @@ layout (constant_id = 16) const uint32_t BiasBins = 0;
 layout (constant_id = 17) const uint32_t GQA_TOK = 1;
 // Native fp8 FA variants: K dimension of the fp8 coopmat MMA (16 or 32)
 layout (constant_id = 18) const uint32_t FP8_K = 16;
+// Head count per token for folded rows and grouped tile reuse.
+layout (constant_id = 19) const uint32_t GQA_RATIO = 1;
 
 const bool USE_MASK_OPT    = (Flags & 1) != 0;
 const bool MASK_ENABLE     = (Flags & 2) != 0;
@@ -39,7 +41,7 @@ const bool FLIP_DIRECT     = (Flags & 128) != 0;
 const bool USE_BIAS        = BiasBins != 0;
 const bool USE_KV_ROWS     = (Flags & 512) != 0;
 const bool KV_INTERLEAVE   = (Flags & 1024) != 0;
-const bool AMD_WINDOWS_F16_U2 = (Flags & 8192) != 0;
+const bool AMD_WINDOWS_F16_U2 = (Flags & 32768) != 0;
 const bool GATHER_KV       = USE_SPARSE || USE_KV_ROWS;
 
 // Round up head sizes to a multiple of 16, for coopmat1/coopmat2 paths
@@ -265,12 +267,12 @@ void init_indices()
     }
 }
 
-// GQA_TOK > 1: tile row r holds token gqa_iq1 * GQA_TOK + r / gqa_ratio and head iq2 + r % gqa_ratio
+// For folded rows and grouped tile reuse, tile row r holds token gqa_iq1 * GQA_TOK + r / gqa_ratio and head iq2 + r % gqa_ratio
 uint32_t row_tok(const in uint32_t r) {
-    return gqa_iq1 * GQA_TOK + r / p.gqa_ratio;
+    return gqa_iq1 * GQA_TOK + r / GQA_RATIO;
 }
 uint32_t row_head(const in uint32_t r) {
-    return iq2 + r % p.gqa_ratio;
+    return iq2 + r % GQA_RATIO;
 }
 bool row_valid(const in uint32_t r) {
     return r < N && row_tok(r) < p.ne2;

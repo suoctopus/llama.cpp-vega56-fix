@@ -19,7 +19,7 @@ This repository is a focused fix derived from the official [ggml-org/llama.cpp](
 
 The repository keeps three branches:
 
-- `master` — upstream-aligned reference branch tracking `ggml-org/llama.cpp`. Currently synced to upstream master `6f307ed553de21f8b0164268d3d32fafea76cef9` (2026-12-30).
+- `master` — upstream-aligned reference branch tracking `ggml-org/llama.cpp`. Currently synced to upstream master `38004c66c115636ed1c281e4f0d941f1da4bd963` (2027-01-02).
 - `fix/vulkan-gcn-fa-prefill` — default branch, based directly on `master`, containing the general Windows AMD proprietary Vulkan GCN fix and Vega 56 prefill/decode tuning for 128-, 256-, and 512-wide heads.
 - `prism/vulkan-gcn-fa-prefill` — Prism fork maintenance branch. Upstream source is `PrismML-Eng/llama.cpp` branch `prism` (currently synced to `052d48e208a21802e818d84de66bf20f2f1f4860`, 2026-12-30); the same Vega 56 fixes and optimizations are ported on top. See `README.md` on that branch for its upstream attribution and porting notes.
 
@@ -107,7 +107,7 @@ This bounds long-running GPU work and removes allocation/synchronization stutter
 
 For scalar F16 attention with exactly 256-wide or 512-wide heads on Windows AMD GCN:
 
-- `ggml-vulkan.cpp` adds pipeline flag `FA_FLAG_AMD_WINDOWS_F16_U2` (bit 8192) for `amd_windows_scalar_f16`.
+- `ggml-vulkan.cpp` adds pipeline flag `FA_FLAG_AMD_WINDOWS_F16_U2` (bit 32768) for `amd_windows_scalar_f16`.
 - `flash_attn_base.glsl` exposes it as `AMD_WINDOWS_F16_U2`.
 - `flash_attn.comp` adds `uvec2` views of the K/V buffers (`KU2`, `VU2`) and unpacks them with `unpackFloat2x16`/`unpackHalf2x16` through `fa_load_k4()` and `fa_load_v4()` instead of reading `f16vec4`.
 
@@ -117,7 +117,7 @@ The 128-wide path does not use this U2 variant; its gain comes from the 16-row s
 
 After the Flash Attention fix made FA on/off performance close, the remaining Qwen3.5 4B prefill bottleneck was quantized matmul. On Windows AMD proprietary GCN, `ggml_vk_amd_large_tile_supported()` previously allowed large tiles only for GCN under RADV, so Windows used only the medium 64x64 tile for Q4_K/Q5_K/Q6_K/Q8_0 prefill GEMMs.
 
-The fix enables the large quantized matmul tile for these types on Windows AMD proprietary GCN and selects: 
+The fix enables the large quantized matmul tile for these types on Windows AMD proprietary GCN and selects:
 
 ```text
 l_warptile_mmq = { 512, 128, 128, 32, 64, 32, 2, 2, 8, 1, 64 }
@@ -361,12 +361,13 @@ Also record GPU core/HBM clocks, power, temperature, and peak dedicated memory w
 
 ## Repository layout and maintenance policy
 
-- `master`: upstream-aligned reference branch, synced from `ggml-org/llama.cpp` `master`. Currently `6f307ed553de21f8b0164268d3d32fafea76cef9`.
+- `master`: upstream-aligned reference branch, synced from `ggml-org/llama.cpp` `master`. Currently `38004c66c115636ed1c281e4f0d941f1da4bd963` (2027-01-02).
 - `fix/vulkan-gcn-fa-prefill`: default working branch; direct child of `master` plus the Vega 56 Vulkan GCN fix/tuning.
 - `prism/vulkan-gcn-fa-prefill`: Prism fork branch; based on `PrismML-Eng/llama.cpp` `prism` (currently `052d48e208a21802e818d84de66bf20f2f1f4860`) plus the ported Vega 56 Vulkan GCN fix/tuning.
 - Code changes on fix versus master are limited to the seven Vulkan files listed in [About this fork](#about-this-fork); lower-level details and rejected experiments are recorded in `docs/development/vulkan-vega56-prefill.md`.
 - Documentation files and the two Windows build workflows are allowed to differ; they must describe the actual fix and workflow defaults, not introduce code behavior.
 - Do not change the 512-wide 4-row staged configuration to 16 rows; the shared-memory guard exists for a reason.
+- The optimization requirements documented in this README take priority over upstream changes. Keep all upstream changes that do not conflict with them; if upstream replaces the relevant logic so an optimization cannot be preserved, stop and report the conflict rather than silently dropping the optimization.
 - Do not re-add temporary environment knobs (`GGML_VK_GCN_FA_*`, `GGML_VK_GCN_MMV_*`), debug-only logging, or unrelated formatting churn. Keep code comments concise and keep unrelated upstream code untouched.
 - User machine conventions: builds require GitHub Actions (local machine has no cmake/cl/ninja); proxy is `http://127.0.0.1:26561`; all downloads/temp scripts/logs go under `E:\My_Files\Download\llamacpp\tmp`; build takes ~15 minutes and artifact is ~40 MB; GitHub artifact downloads through the proxy can be slow and should use resumable `curl -C -`.
 - Current final validation baseline (Windows Vega 56, AMD proprietary Vulkan, 32 KiB shared memory):
@@ -396,14 +397,14 @@ git switch fix/vulkan-gcn-fa-prefill
 git merge master
 ```
 
-Resolve any conflicts in the seven Vulkan files (most likely none; upstream occasionally touches `ggml-vulkan.cpp` or shaders). Then review/verify:
+Resolve conflicts in the Vulkan files by preserving the optimization requirements documented in this README. Keep unrelated upstream changes. If an upstream rewrite prevents a documented optimization from being preserved, stop and report it instead of silently changing the optimization. Then review/verify:
 
 - `ggml_vk_amd_large_tile_supported()`: Windows AMD proprietary GCN returns true for `GGML_TYPE_COUNT`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `F16`; integer path remains false; RADV GCN keeps its own type table.
 - `ggml_vk_load_shaders()` chip tuning: Windows GCN proprietary overrides `l_warptile_mmq = {512,128,128,32,64,32,2,2,8,1,64}`, `l_mmq_wg_denoms = {128,128,1}`, `l_warptile = {256,128,128,16,64,64,2,4,4,1,64}` after generic chip tuning; `rm_iq = rm_kq` for GCN decode matvec.
 - `get_fa_tuning_params_scalar()` Windows GCN branches: 512-wide uses `block_rows=4, block_cols=16, d_split=16, row_split=4` (unchanged), `shmem_staging=1`, `workgroup_size=4*subgroup_size`; 256/128-wide use `block_rows=16, block_cols=32, d_split=16, row_split=8, shmem_staging=1, workgroup_size=8*subgroup_size` with shared-memory/workgroup validity guards. Do NOT apply the 16-row config to 512-wide heads.
 - `get_fa_pipeline_state()`: `FA_FLAG_AMD_WINDOWS_F16_U2` flag for Windows GCN scalar F16 K/V with 256/512 head dims.
 - `ggml_vk_flash_attn()`: `use_mask_opt` has no GCN architecture exclusion; `amd_gcn_split_k_limit` applies only when `KV > 16384` (forced split `CEIL_DIV(KV, 2048)`), split-K scratch grows in 16 MiB steps.
-- Decode shaders contain B-load hoisting for `mul_mat_vec_q4_k/q5_k/q6_k/iq4_xs.comp`; `q6_K` has no per-row shared-memory scale cache/barrier.
+- Decode shaders contain B-load hoisting for `mul_mat_vec_q4_k/q5_k/q6_k/iq4_xs.comp`; `q6_K` has no per-row shared-memory scale cache/barrier. Keep each shader's actual row loop bounded by `num_rows`.
 - No `GGML_VK_GCN_*` experiment environment variables remain.
 
 ### 3. Update `prism/vulkan-gcn-fa-prefill` from `PrismML-Eng/llama.cpp`

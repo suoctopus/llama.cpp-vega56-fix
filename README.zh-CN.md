@@ -19,7 +19,7 @@
 
 仓库保留三个分支：
 
-- `master`：与上游对齐的参考分支，跟踪 `ggml-org/llama.cpp`。当前已同步到上游 master `6f307ed553de21f8b0164268d3d32fafea76cef9`（2026-12-30）。
+- `master`：与上游对齐的参考分支，跟踪 `ggml-org/llama.cpp`。当前已同步到上游 master `38004c66c115636ed1c281e4f0d941f1da4bd963`（2027-01-02）。
 - `fix/vulkan-gcn-fa-prefill`：默认分支，直接从 `master` 派生，包含 Windows AMD 专有 Vulkan GCN 的通用修复及 Vega 56 预填充/解码优化，覆盖 128、256、512 宽 head。
 - `prism/vulkan-gcn-fa-prefill`：Prism fork 维护分支。上游来源为 `PrismML-Eng/llama.cpp` 的 `prism` 分支（当前同步到 `052d48e208a21802e818d84de66bf20f2f1f4860`，2026-12-30），并在其上移植同样的 Vega 56 修复和优化。上游来源与移植说明见该分支的 `README.md`。
 
@@ -107,7 +107,7 @@ Windows GCN 上 scalar shader 存在以下问题：
 
 针对 Windows AMD GCN 上 head 维度恰好为 256 或 512 的 scalar F16 attention：
 
-- `ggml-vulkan.cpp` 为 `amd_windows_scalar_f16` 增加 pipeline flag `FA_FLAG_AMD_WINDOWS_F16_U2`（bit 8192）。
+- `ggml-vulkan.cpp` 为 `amd_windows_scalar_f16` 增加 pipeline flag `FA_FLAG_AMD_WINDOWS_F16_U2`（bit 32768）。
 - `flash_attn_base.glsl` 暴露 `AMD_WINDOWS_F16_U2`。
 - `flash_attn.comp` 增加 K/V buffer 的 `uvec2` 视图（`KU2`、`VU2`），在 `fa_load_k4()` 和 `fa_load_v4()` 中通过 `unpackFloat2x16`/`unpackHalf2x16` 解包，替代直接读取 `f16vec4`。
 
@@ -361,12 +361,13 @@ Release 保留策略：两个分支都构建验证完成后，只保留最新的
 
 ## 仓库结构与维护约定
 
-- `master`：与上游对齐的参考分支，跟踪 `ggml-org/llama.cpp` 的 `master`，当前为 `6f307ed553de21f8b0164268d3d32fafea76cef9`。
+- `master`：与上游对齐的参考分支，跟踪 `ggml-org/llama.cpp` 的 `master`，当前为 `38004c66c115636ed1c281e4f0d941f1da4bd963`（2027-01-02）。
 - `fix/vulkan-gcn-fa-prefill`：默认开发分支，直接基于 `master` 加 Vega 56 Vulkan GCN 修复/调优。
 - `prism/vulkan-gcn-fa-prefill`：Prism fork 分支，基于 `PrismML-Eng/llama.cpp` 的 `prism`（当前 `052d48e208a21802e818d84de66bf20f2f1f4860`）并移植同样的 Vega 56 Vulkan GCN 修复/调优。
 - fix 相对 master 的代码修改仅限 [本项目是什么](#本项目是什么) 中列出的七个 Vulkan 文件；底层细节和被否决实验见 `docs/development/vulkan-vega56-prefill.md`。
 - 文档和两个 Windows 构建 workflow 允许存在差异，但必须准确描述实际修复和 workflow 默认行为，不能引入代码行为变化。
 - 不要把 512 宽的 4 行 staging 配置改成 16 行；共享内存检查是有原因的。
+- 本 README 记录的优化要求优先于上游改动。与这些要求不冲突的上游更新都应保留；如果上游重写了相关逻辑，导致某项优化无法保留，应暂停并报告冲突，不要静默删除该优化。
 - 不要在默认分支恢复临时环境变量开关（`GGML_VK_GCN_FA_*`、`GGML_VK_GCN_MMV_*`）、仅调试用日志或无关格式化改动。代码注释保持简洁，无关上游代码保持不动。
 - 本机工作约定：本地没有 cmake/cl/ninja，必须通过 GitHub Actions 构建；代理为 `http://127.0.0.1:26561`；所有下载/临时脚本/日志放在 `E:\My_Files\Download\llamacpp\tmp`；单次构建约 15 分钟、产物约 40 MB；通过代理下载 artifact 可能超时，使用可续传 `curl -C -`。
 - 当前最终验证基线（Windows Vega 56，AMD 专有 Vulkan，32 KiB 共享内存）：
@@ -396,14 +397,14 @@ git switch fix/vulkan-gcn-fa-prefill
 git merge master
 ```
 
-解决七个 Vulkan 文件中的冲突（通常没有冲突；上游偶尔修改 `ggml-vulkan.cpp` 或 shader），然后重点检查/确认：
+解决 Vulkan 文件冲突时，按本 README 记录的优化要求保留专项优化，同时接纳不冲突的上游改动。如果上游重写导致某项已记录优化无法保留，应暂停并报告，不要静默改变优化。然后重点检查/确认：
 
 - `ggml_vk_amd_large_tile_supported()`：Windows AMD 专有 GCN 对 `GGML_TYPE_COUNT`、`Q4_K`、`Q5_K`、`Q6_K`、`Q8_0`、`F16` 返回 true；整数路径保持 false；RADV GCN 保留自己的类型表。
 - `ggml_vk_load_shaders()` 芯片调优：Windows GCN 专有驱动在通用芯片调优之后覆盖 `l_warptile_mmq = {512,128,128,32,64,32,2,2,8,1,64}`、`l_mmq_wg_denoms = {128,128,1}`、`l_warptile = {256,128,128,16,64,64,2,4,4,1,64}`；GCN 解码 matvec 设置 `rm_iq = rm_kq`。
 - `get_fa_tuning_params_scalar()` Windows GCN 分支：512 宽使用 `block_rows=4, block_cols=16, d_split=16, row_split=4`（不变）、`shmem_staging=1`、`workgroup_size=4*subgroup_size`；256/128 宽使用 `block_rows=16, block_cols=32, d_split=16, row_split=8, shmem_staging=1, workgroup_size=8*subgroup_size`，并保留共享内存/workgroup 有效性检查。不要把 16 行配置用于 512 宽 head。
 - `get_fa_pipeline_state()`：Windows GCN scalar F16 K/V 且 head 为 256/512 时启用 `FA_FLAG_AMD_WINDOWS_F16_U2`。
 - `ggml_vk_flash_attn()`：`use_mask_opt` 不再排除 GCN；`amd_gcn_split_k_limit` 仅在 `KV > 16384` 生效（强制 split `CEIL_DIV(KV, 2048)`），split-K scratch 按 16 MiB 阶梯增长。
-- 解码 shader 中 `mul_mat_vec_q4_k/q5_k/q6_k/iq4_xs.comp` 保留 B 向量加载提升；`q6_K` 不包含每行 shared memory scale cache/barrier。
+- 解码 shader 中 `mul_mat_vec_q4_k/q5_k/q6_k/iq4_xs.comp` 保留 B 向量加载提升；`q6_K` 不包含每行 shared memory scale cache/barrier；各 shader 的实际行循环必须受 `num_rows` 限制。
 - 代码中不得残留 `GGML_VK_GCN_*` 实验环境变量。
 
 ### 3. 从 `PrismML-Eng/llama.cpp` 更新 `prism/vulkan-gcn-fa-prefill`
