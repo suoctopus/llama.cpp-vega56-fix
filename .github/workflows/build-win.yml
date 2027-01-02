@@ -1,0 +1,74 @@
+name: build-llama-vulkan-win
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "要编译的分支/Tag/Commit（默认：fix/vulkan-gcn-sparse-prefill）"
+        required: false
+        default: "fix/vulkan-gcn-sparse-prefill"
+
+jobs:
+  build-windows-vulkan:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || 'fix/vulkan-gcn-sparse-prefill' }}
+          fetch-depth: 1
+
+      - name: Show commit info
+        shell: pwsh
+        run: |
+          git branch -a
+          git log -1 --oneline
+          if (Test-Path "ggml/src/ggml-vulkan/ggml-vulkan.cpp") {
+            $found = Select-String -Path "ggml/src/ggml-vulkan/ggml-vulkan.cpp" -Pattern "AMD_GCN"
+            if ($found) {
+              $found | Select-Object -First 5
+            } else {
+              Write-Host "AMD_GCN not found (building current repository code as-is)."
+            }
+          }
+
+      - name: Install Vulkan SDK
+        shell: pwsh
+        env:
+          VULKAN_VERSION: 1.4.357.0
+        run: |
+          curl.exe -o "$env:RUNNER_TEMP\VulkanSDK-Installer.exe" -L "https://sdk.lunarg.com/sdk/download/${env:VULKAN_VERSION}/windows/vulkansdk-windows-X64-${env:VULKAN_VERSION}.exe"
+          & "$env:RUNNER_TEMP\VulkanSDK-Installer.exe" --accept-licenses --default-answer --confirm-command install
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=C:\VulkanSDK\${env:VULKAN_VERSION}"
+          Add-Content $env:GITHUB_PATH "C:\VulkanSDK\${env:VULKAN_VERSION}\bin"
+
+      - name: Configure (Vulkan, Release, Universal)
+        shell: pwsh
+        run: |
+          cmake -B build -G "Visual Studio 17 2022" -A x64 `
+            -DGGML_VULKAN=ON `
+            -DGGML_NATIVE=OFF `
+            -DGGML_BACKEND_DL=ON `
+            -DGGML_CPU_ALL_VARIANTS=ON `
+            -DLLAMA_BUILD_BORINGSSL=ON `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DLLAMA_BUILD_EXAMPLES=OFF `
+            -DLLAMA_BUILD_TESTS=OFF `
+            -DLLAMA_BUILD_TOOLS=ON `
+            -DLLAMA_BUILD_SERVER=ON
+
+      - name: Build all targets
+        shell: pwsh
+        run: |
+          cmake --build build --config Release --parallel 4
+          Get-ChildItem build\bin\Release
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-win-vulkan-x64
+          path: |
+            build/bin/Release/*.exe
+            build/bin/Release/*.dll
+          if-no-files-found: error
+          retention-days: 30
