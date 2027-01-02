@@ -404,7 +404,7 @@ Resolve conflicts in the Vulkan files by preserving the optimization requirement
 - `get_fa_tuning_params_scalar()` Windows GCN branches: 512-wide uses `block_rows=4, block_cols=16, d_split=16, row_split=4` (unchanged), `shmem_staging=1`, `workgroup_size=4*subgroup_size`; 256/128-wide use `block_rows=16, block_cols=32, d_split=16, row_split=8, shmem_staging=1, workgroup_size=8*subgroup_size` with shared-memory/workgroup validity guards. Do NOT apply the 16-row config to 512-wide heads.
 - `get_fa_pipeline_state()`: `FA_FLAG_AMD_WINDOWS_F16_U2` flag for Windows GCN scalar F16 K/V with 256/512 head dims.
 - `ggml_vk_flash_attn()`: `use_mask_opt` has no GCN architecture exclusion; `amd_gcn_split_k_limit` applies only when `KV > 16384` (forced split `CEIL_DIV(KV, 2048)`), split-K scratch grows in 16 MiB steps.
-- Decode shaders contain B-load hoisting for `mul_mat_vec_q4_k/q5_k/q6_k/iq4_xs.comp`; `q6_K` has no per-row shared-memory scale cache/barrier. Keep each shader's actual row loop bounded by `num_rows`.
+- Decode shaders contain B-load hoisting for `mul_mat_vec_q4_k/q5_k/q6_k/iq4_xs.comp`; `q6_K` has no per-row shared-memory scale cache/barrier. Keep the upstream fixed-`NUM_ROWS` loop with tail iterations reusing the last valid row; these loop bounds are not a Vega-specific optimization.
 - No `GGML_VK_GCN_*` experiment environment variables remain.
 
 ### 3. Update `prism/vulkan-gcn-fa-prefill` from `PrismML-Eng/llama.cpp`

@@ -404,7 +404,7 @@ git merge master
 - `get_fa_tuning_params_scalar()` Windows GCN 分支：512 宽使用 `block_rows=4, block_cols=16, d_split=16, row_split=4`（不变）、`shmem_staging=1`、`workgroup_size=4*subgroup_size`；256/128 宽使用 `block_rows=16, block_cols=32, d_split=16, row_split=8, shmem_staging=1, workgroup_size=8*subgroup_size`，并保留共享内存/workgroup 有效性检查。不要把 16 行配置用于 512 宽 head。
 - `get_fa_pipeline_state()`：Windows GCN scalar F16 K/V 且 head 为 256/512 时启用 `FA_FLAG_AMD_WINDOWS_F16_U2`。
 - `ggml_vk_flash_attn()`：`use_mask_opt` 不再排除 GCN；`amd_gcn_split_k_limit` 仅在 `KV > 16384` 生效（强制 split `CEIL_DIV(KV, 2048)`），split-K scratch 按 16 MiB 阶梯增长。
-- 解码 shader 中 `mul_mat_vec_q4_k/q5_k/q6_k/iq4_xs.comp` 保留 B 向量加载提升；`q6_K` 不包含每行 shared memory scale cache/barrier；各 shader 的实际行循环必须受 `num_rows` 限制。
+- 解码 shader 中 `mul_mat_vec_q4_k/q5_k/q6_k/iq4_xs.comp` 保留 B 向量加载提升；`q6_K` 不包含每行 shared memory scale cache/barrier。行循环采用上游固定 `NUM_ROWS`，尾部迭代复用最后一个有效行；循环边界不是 Vega 专项优化。
 - 代码中不得残留 `GGML_VK_GCN_*` 实验环境变量。
 
 ### 3. 从 `PrismML-Eng/llama.cpp` 更新 `prism/vulkan-gcn-fa-prefill`
