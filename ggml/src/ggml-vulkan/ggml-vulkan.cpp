@@ -7726,7 +7726,6 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
         }
     }
 
-
     const size_t dst_idx = d_type == GGML_TYPE_BF16;
     if (b_type == GGML_TYPE_Q8_1) {
         if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL && !ggml_vk_mmvq_uses_shmem_lut(a_type)) {
